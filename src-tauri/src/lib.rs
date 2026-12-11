@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod commands;
 pub mod core;
 pub mod download;
@@ -16,8 +17,10 @@ pub mod procs;
 pub mod render;
 pub mod selfupdate;
 pub mod services;
+pub mod setup;
 pub mod snapshots;
 pub mod sources;
+pub mod startup;
 pub mod store;
 pub mod tray;
 pub mod uninstall;
@@ -215,6 +218,15 @@ pub fn run() {
             commands::open_driver_page,
             commands::check_self_update,
             commands::restart_pc,
+            commands::get_startup_items,
+            commands::set_startup_enabled,
+            commands::open_path_in_folder,
+            commands::get_storage_breakdown,
+            commands::clear_http_cache,
+            commands::clear_settings_snapshots,
+            commands::export_setup,
+            commands::import_setup,
+            commands::apply_setup_import,
         ])
         .build(context())
         .expect("error while building The Updater 3D")

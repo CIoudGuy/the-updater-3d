@@ -97,6 +97,9 @@ pub struct AppEntry {
     #[serde(default)]
     pub studio: Option<bool>,
     pub channel: Option<String>,
+    /// Active version pin ("4.5.2" exact, or "4.*" / "4.5.*" line pin).
+    #[serde(default)]
+    pub pinned: Option<String>,
     pub note: Option<String>,
     pub job_id: Option<String>,
 }
@@ -348,7 +351,7 @@ pub enum AutoMode {
     Install,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sources {
     pub adobe: bool,
@@ -382,6 +385,10 @@ pub struct Settings {
     /// notified or installed. Its own list (not an AutoMode), so older versions still read
     /// these settings.
     pub ignored: BTreeSet<String>,
+    /// Apps pinned to a specific version ("4.5.2") or release line ("4.*", "4.5.*").
+    pub pinned: BTreeMap<String, String>,
+    /// Extra folders scanned for portable apps without Start Menu or Desktop shortcuts.
+    pub portable_dirs: Vec<String>,
     /// Apps the user chose updates for: true gets their pre-releases (betas, release
     /// candidates), false only final versions. An app not listed goes by its copy (a pre-release
     /// copy keeps getting pre-releases) or, for the Craft apps, `craft_prereleases`.
@@ -430,6 +437,8 @@ impl Default for Settings {
             window_end: "06:00".into(),
             exceptions: BTreeMap::new(),
             ignored: BTreeSet::new(),
+            pinned: BTreeMap::new(),
+            portable_dirs: Vec::new(),
             pre_releases: BTreeMap::new(),
             driver_studio: BTreeMap::new(),
             keep_previous_versions: false,
@@ -500,9 +509,12 @@ pub struct Status {
     pub machine: String,
     #[serde(default)]
     pub machine_tier: crate::machine::Tier,
-    /// A driver installed since the app started needs a restart to finish
+    /// A driver or Windows update installed since the app started needs a restart to finish
     #[serde(default)]
     pub restart_needed: bool,
+    /// What needs the restart: "drivers", "updates", or "updates and drivers"
+    #[serde(default)]
+    pub restart_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

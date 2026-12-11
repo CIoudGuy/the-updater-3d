@@ -1,6 +1,6 @@
 // Every backend command. Names match #[tauri::command] functions in src-tauri/src/commands.rs.
 // Arguments are passed as camelCase keys.
-import type { ActivityEntry, BackupInfo, BrowsePage, CatalogEntry, LeftoverResult, LeftoverScan, OtherBuild, OtherIcon, PrefsItem, SelfInfo, ServiceInfo, Settings, Snapshot, VersionInfo } from "./types";
+import type { ActivityEntry, BackupInfo, BrowsePage, CatalogEntry, LeftoverResult, LeftoverScan, OtherBuild, OtherIcon, PrefsItem, SelfInfo, ServiceInfo, Settings, SetupImportPreview, SetupRules, Snapshot, StartupItem, StorageBreakdown, VersionInfo } from "./types";
 import type { OtherSort } from "./browse";
 
 export interface Commands {
@@ -103,4 +103,20 @@ export interface Commands {
   test_notification: { args: {}; ret: void };
   /** Downloads and installs the newer The Updater 3D (status.selfUpdate), then restarts it. */
   install_self_update: { args: {}; ret: void };
+  /** Windows startup entries for this user and all users. */
+  get_startup_items: { args: {}; ret: StartupItem[] };
+  /** Enable or disable a Windows startup entry via StartupApproved. */
+  set_startup_enabled: { args: { id: string; enabled: boolean }; ret: void };
+  /** Reveal an arbitrary file or folder in Explorer. */
+  open_path_in_folder: { args: { path: string }; ret: void };
+  /** Storage breakdown across caches, backups, drives, and largest apps. */
+  get_storage_breakdown: { args: {}; ret: StorageBreakdown };
+  clear_http_cache: { args: {}; ret: number };
+  clear_settings_snapshots: { args: {}; ret: number };
+  /** Export installed apps and update rules to a JSON file. */
+  export_setup: { args: {}; ret: string | null };
+  /** Pick a setup JSON file and preview missing apps on this PC. */
+  import_setup: { args: {}; ret: SetupImportPreview | null };
+  /** Install selected missing apps from an imported setup and optionally merge rules. */
+  apply_setup_import: { args: { appIds: string[]; rules: SetupRules | null }; ret: number };
 }

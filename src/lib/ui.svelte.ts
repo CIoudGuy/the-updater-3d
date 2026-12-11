@@ -1,5 +1,5 @@
 // Transient UI state: popovers, dialogs, view preferences.
-import type { AppEntry, CatalogEntry } from "./types";
+import type { AppEntry, CatalogEntry, SetupImportPreview } from "./types";
 import type { BrowseState, OtherSort } from "./browse";
 import { focusAfterLeave } from "./keys";
 import { store } from "./store.svelte";
@@ -52,7 +52,8 @@ export type DialogState =
       proceed: () => void;
       onClearCache: () => void;
       onRelocate: () => void;
-    };
+    }
+  | { type: "import-setup"; preview: SetupImportPreview };
 
 export type InstalledFilter = "updates" | "all" | "drivers" | "recent";
 export type InstalledGroup = "all" | "Adobe" | "Craft apps" | "Blender" | "More apps" | "Other apps" | "Drivers" | "Windows" | "Other programs";

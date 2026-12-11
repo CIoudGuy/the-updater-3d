@@ -186,6 +186,18 @@ pub enum Step {
     /// the copy's program file, `nested` the program's path in the zip when the catalog names it.
     /// Its program files are replaced, the data next to them stays.
     ReplacePortable { zip: PathBuf, program: PathBuf, nested: Option<String>, elevated: bool, label: String },
+    /// End processes by PID through Win32 TerminateProcess (no taskkill.exe).
+    CloseProcesses { pids: Vec<u32>, label: String },
+    /// Start or stop a Windows service through the Service Control Manager (no sc.exe).
+    ServiceControl { name: String, start: bool, label: String },
+    /// Register or replace a scheduled task from XML through Task Scheduler COM (no schtasks.exe).
+    RegisterTask { path: String, xml: String, label: String },
+    /// Delete a scheduled task through Task Scheduler COM (no schtasks.exe).
+    DeleteTask { path: String, label: String },
+    /// Import a saved .reg file through Windows registry APIs (no reg.exe).
+    ImportReg { file: PathBuf, elevated: bool, label: String },
+    /// Enable or disable a Windows startup entry via StartupApproved registry APIs.
+    SetStartupApproved { hive: crate::uninstall::Hive, subkey: String, name: String, enabled: bool, label: String },
 }
 
 impl Step {
@@ -202,7 +214,13 @@ impl Step {
             | Step::AddPackage { label, .. }
             | Step::RemovePackage { label, .. }
             | Step::Leftover { label, .. }
-            | Step::ReplacePortable { label, .. } => label,
+            | Step::ReplacePortable { label, .. }
+            | Step::CloseProcesses { label, .. }
+            | Step::ServiceControl { label, .. }
+            | Step::RegisterTask { label, .. }
+            | Step::DeleteTask { label, .. }
+            | Step::ImportReg { label, .. }
+            | Step::SetStartupApproved { label, .. } => label,
             Step::WriteFile { .. } => "Writing settings",
             Step::RemoveFile { .. } => "Cleaning up",
         }
@@ -214,7 +232,18 @@ impl Step {
     }
     pub fn elevated(&self) -> bool {
         match self {
-            Step::Run { elevated, .. } | Step::ExtractZip { elevated, .. } | Step::RemoveDir { elevated, .. } | Step::WriteFile { elevated, .. } | Step::RemoveIfOnlyUninstaller { elevated, .. } | Step::Leftover { elevated, .. } | Step::AddPackage { elevated, .. } | Step::RemovePackage { elevated, .. } | Step::ReplacePortable { elevated, .. } => *elevated,
+            Step::Run { elevated, .. }
+            | Step::ExtractZip { elevated, .. }
+            | Step::RemoveDir { elevated, .. }
+            | Step::WriteFile { elevated, .. }
+            | Step::RemoveIfOnlyUninstaller { elevated, .. }
+            | Step::Leftover { elevated, .. }
+            | Step::AddPackage { elevated, .. }
+            | Step::RemovePackage { elevated, .. }
+            | Step::ReplacePortable { elevated, .. }
+            | Step::ImportReg { elevated, .. } => *elevated,
+            Step::SetStartupApproved { hive, .. } => *hive == crate::uninstall::Hive::Hklm,
+            Step::CloseProcesses { .. } | Step::ServiceControl { .. } | Step::RegisterTask { .. } | Step::DeleteTask { .. } => true,
             _ => false,
         }
     }
@@ -316,9 +345,39 @@ pub fn update_offered(latest: &str, installed: &str, beta_channel: bool) -> bool
     tools::cmp_ver(latest, installed) == std::cmp::Ordering::Greater || (beta_channel && latest != installed)
 }
 
+/// Does a user's version pin allow updating to `latest`?
+/// - Wildcard line pin (`"4.*"` or `"4.5.*"`): allows versions sharing that numeric prefix.
+/// - Exact pin (`"4.5.2"`): holds on that version and blocks any newer version.
+pub fn version_allowed_by_pin(pin: &str, latest: &str) -> bool {
+    let p = pin.trim();
+    if p.is_empty() {
+        return true;
+    }
+    if let Some(prefix) = p.strip_suffix(".*").or_else(|| p.strip_suffix(".x")).or_else(|| p.strip_suffix(".X")) {
+        let want = crate::version::parts(prefix);
+        let got = crate::version::parts(latest);
+        !want.is_empty() && got.len() >= want.len() && got[..want.len()] == want[..]
+    } else {
+        crate::version::cmp(latest, p) != std::cmp::Ordering::Greater
+    }
+}
+
 #[cfg(test)]
 mod update_tests {
-    use super::update_offered;
+    use super::{update_offered, version_allowed_by_pin};
+
+    #[test]
+    fn version_pinning_holds_exact_versions_or_tracks_a_release_line() {
+        assert!(!version_allowed_by_pin("4.5.2", "4.5.3"));
+        assert!(!version_allowed_by_pin("4.5.2", "5.0.0"));
+        assert!(version_allowed_by_pin("4.5.2", "4.5.2"));
+        assert!(version_allowed_by_pin("4.*", "4.5.9"));
+        assert!(version_allowed_by_pin("4.*", "4.9.0"));
+        assert!(!version_allowed_by_pin("4.*", "5.0.0"));
+        assert!(version_allowed_by_pin("4.5.*", "4.5.9"));
+        assert!(!version_allowed_by_pin("4.5.*", "4.6.0"));
+        assert!(version_allowed_by_pin("", "99.0"));
+    }
 
     #[test]
     fn a_final_release_updates_its_pre_release() {

@@ -103,14 +103,10 @@ pub fn stop(name: &str) -> anyhow::Result<Action> {
             anyhow::bail!("{} is needed for sign-in and licensing", k.display);
         }
         if let Some(svc) = k.service {
-            return Ok(Action::Elevated(Step::Run {
-                exe: "sc.exe".into(),
-                args: vec!["stop".into(), svc.into()],
-                cwd: None,
-                ok_codes: vec![0, 1062],
-                elevated: true,
+            return Ok(Action::Elevated(Step::ServiceControl {
+                name: svc.into(),
+                start: false,
                 label: format!("Stopping {}", k.display),
-                log: None,
             }));
         }
     }
@@ -120,14 +116,10 @@ pub fn stop(name: &str) -> anyhow::Result<Action> {
 
 pub fn start(name: &str) -> anyhow::Result<Action> {
     if let Some(k) = KNOWN.iter().find(|k| k.service == Some(name)) {
-        return Ok(Action::Elevated(Step::Run {
-            exe: "sc.exe".into(),
-            args: vec!["start".into(), k.service.unwrap().into()],
-            cwd: None,
-            ok_codes: vec![0, 1056],
-            elevated: true,
+        return Ok(Action::Elevated(Step::ServiceControl {
+            name: k.service.unwrap().into(),
+            start: true,
             label: format!("Starting {}", k.display),
-            log: None,
         }));
     }
     Ok(Action::OpenCc)

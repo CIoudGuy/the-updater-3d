@@ -61,6 +61,28 @@
     if (!app) return;
     store.patchSettings({ preReleases: { ...(store.settings.preReleases ?? {}), [app.id]: v === "pre" } });
   }
+  /** Version pin: hold current version or stay on its major line (e.g. 4.*). */
+  const pinVal = $derived(app ? (store.settings.pinned?.[app.id] ?? app.pinned ?? "") : "");
+  const majorLine = $derived.by(() => {
+    const m = app?.version.match(/^(\d+)\./);
+    return m ? `${m[1]}.*` : null;
+  });
+  const pinMode = $derived(!pinVal ? "off" : pinVal.endsWith(".*") ? "major" : "exact");
+  const pinOpts = $derived([
+    { value: "off", label: "Off" },
+    ...(majorLine ? [{ value: "major", label: `Stay on ${majorLine}` }] : []),
+    { value: "exact", label: "Hold version" },
+  ]);
+  function setPin(mode: string) {
+    if (!app) return;
+    const next = { ...(store.settings.pinned ?? {}) };
+    if (mode === "off") delete next[app.id];
+    else if (mode === "major" && majorLine) next[app.id] = majorLine;
+    else next[app.id] = app.version;
+    store.patchSettings({ pinned: next });
+  }
+  const canPin = $derived(!!app && !app.readOnly && !listedOnly(app) && !isDriver && !app.isSelf);
+
   /** Game Ready or Studio driver: shown for an NVIDIA card that has a Studio driver */
   // The choice shows at once; the driver check that follows it takes a while (Windows Update).
   const studioOn = $derived(app?.studio == null ? null : (store.settings.driverStudio?.[app.id] ?? app.studio));
@@ -166,6 +188,7 @@
     if (listedOnly(app) && !job) return app.status === "missing" ? "Uninstaller missing" : "Installed";
     if (isDriver && !job && app.status === "update" && app.manualUrl) return isWin ? "Install it from Windows Update" : `${app.latest} available from its maker`;
     if (!job && ignored) return app.latest && cmpVersion(app.latest, app.version) > 0 ? `Updates off, ${app.latest} is out` : "Updates off";
+    if (!job && pinVal && app.status === "current") return `Pinned to ${pinVal}`;
     switch (app.status) {
       case "update":
         return `${app.latest} available${app.updateSize ? ", " + bytes(app.updateSize) : ""}`;
@@ -317,6 +340,12 @@
         <div class="blk">
           <span class="lbl" id="studio-lbl">Driver</span>
           <Segmented options={studioOpts} value={studioOn ? "studio" : "gr"} onchange={setStudio} label="Game Ready or Studio driver" />
+        </div>
+        {/if}
+        {#if canPin}
+        <div class="blk">
+          <span class="lbl">Version pin</span>
+          <Segmented options={pinOpts} value={pinMode} onchange={setPin} label="Version pin" />
         </div>
         {/if}
         {#if app.source === "other" && !app.isSelf}<OtherBuilds id={app.id} />{/if}

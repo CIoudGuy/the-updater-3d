@@ -30,7 +30,7 @@ pub fn outline(fragment: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in TOKEN.captures_iter(fragment) {
         let text = strip_tags(&c[2]);
-        let text = REFS.replace_all(&text, "").trim().trim_end_matches('.').trim().to_string();
+        let text = REFS.replace_all(&text, "").trim().trim_end_matches(['.', '\u{00B6}']).trim().to_string();
         if text.is_empty() {
             continue;
         }

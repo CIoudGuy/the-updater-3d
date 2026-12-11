@@ -20,25 +20,30 @@ Finds what you have, shows what changed, and updates everything in one click.
 ## Features
 
 - **One list for everything.** Every installed app, its version, and whether an update is waiting.
-  Portable apps count too: a portable browser like Thorium is found through its shortcut and
-  updated in place, with its profile kept.
+  Portable apps count too: a portable browser like Thorium is found through its shortcut or custom
+  portable folders in Settings and updated in place, with its profile kept.
 - **Update all in one click.** Downloads run in parallel over several connections; installs run
-  silently, one at a time, in the background.
+  silently, one at a time, in the background. Select mode lets you update, skip or uninstall
+  multiple apps together.
 - **Full change lists.** Release notes for every version, straight from each publisher.
 - **Safe by default.** Every download is checked against the publisher's checksum or signature
   before anything runs. Nothing is installed that fails the check.
 - **Picks up where it left off.** Pause, resume, lost connection or a restart: downloads continue
   instead of starting over.
-- **Roll back or keep versions.** Install any older version, or keep Blender, Godot and Unity
-  versions side by side. Settings are saved before every update, so a rollback can put back the
-  ones the older version had.
+- **Roll back, pin or keep versions.** Install any older version, pin an app to its current major
+  series or exact version, or keep Blender, Godot and Unity versions side by side. Settings are
+  saved before every update, so a rollback can put back the ones the older version had.
 - **Stable or pre-release.** Each app that publishes betas or release candidates (and NVIDIA's and
   Intel's beta drivers) can follow them, or stay on final versions. Betas published as their own
   apps, like Chrome Beta or VS Code Insiders, are linked from the app's page.
 - **Get new apps.** Browse and search the full catalog, with descriptions, icons and change lists.
-- **A better uninstaller.** Every program on the PC, uninstalled cleanly: leftover files, registry
-  keys, shortcuts, services and startup entries are shown before anything is deleted, with a
-  30-day restore. Also finds broken entries and dead shortcuts.
+- **A better uninstaller and cleanup tools.** Every program on the PC, uninstalled cleanly:
+  leftover files, registry keys, shortcuts, services and startup entries are shown before anything
+  is deleted, with a 30-day restore. Also manages Windows startup programs, breaks down disk space
+  and caches, and finds broken entries and dead shortcuts.
+- **Move setups and script checks.** Export your installed apps and update rules to JSON and import
+  them on another PC, or run headless checks from the command line (`--list`, `--updates`,
+  `--check`, `--json`).
 - **Light and quiet.** A small background checker sends a notification when updates are ready
   (click it to open the app on that page), tuned to your PC so it stays fast on older machines.
 

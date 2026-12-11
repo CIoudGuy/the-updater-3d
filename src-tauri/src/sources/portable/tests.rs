@@ -69,6 +69,21 @@ fn a_portable_browser_is_found_by_its_shortcut_once_per_folder() {
 }
 
 #[test]
+fn portable_apps_in_custom_folders_are_found_without_shortcuts() {
+    let fx = Fx::new("custom-dir");
+    let exe = fx.file("PortableTools\\Zapster\\zapster.exe", &"MZ".repeat(200));
+    fx.file("PortableTools\\Zapster\\unins000.exe.bak", "x");
+    fx.file("PortableTools\\Crash\\crashpad_handler.exe", "MZ");
+    let extra = executables_in(&[fx.0.join("PortableTools")]);
+    assert!(extra.iter().any(|p| same_path(p, &exe)));
+    assert!(!extra.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains("crashpad"))));
+    let found = candidates_with_exes(&[], &extra, &[], &[], &thorium_like);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].display_name, "Zapster");
+    assert!(same_path(Path::new(&found[0].key), &exe));
+}
+
+#[test]
 fn a_program_an_installed_app_covers_is_not_a_portable_copy() {
     let fx = Fx::new("covered");
     // In the folder an entry of Windows' list names.

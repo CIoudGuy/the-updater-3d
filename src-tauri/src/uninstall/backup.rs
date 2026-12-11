@@ -128,6 +128,204 @@ pub fn write_reg(file: &Path, text: &str) -> Result<()> {
     std::fs::write(file, b).with_context(|| format!("write {}", file.display()))
 }
 
+/// Decode a UTF-16LE, UTF-16BE, or UTF-8 text file (.reg or task .xml).
+pub fn read_text_auto(file: &Path) -> Result<String> {
+    let raw = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    if raw.starts_with(&[0xFF, 0xFE]) && raw.len() >= 2 {
+        let u16s: Vec<u16> = raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        Ok(String::from_utf16_lossy(&u16s))
+    } else if raw.starts_with(&[0xFE, 0xFF]) && raw.len() >= 2 {
+        let u16s: Vec<u16> = raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+        Ok(String::from_utf16_lossy(&u16s))
+    } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        Ok(String::from_utf8_lossy(&raw[3..]).into_owned())
+    } else {
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+}
+
+fn reg_type_from_num(n: u32) -> RegType {
+    match n {
+        0 => RegType::REG_NONE,
+        1 => RegType::REG_SZ,
+        2 => RegType::REG_EXPAND_SZ,
+        3 => RegType::REG_BINARY,
+        4 => RegType::REG_DWORD,
+        5 => RegType::REG_DWORD_BIG_ENDIAN,
+        6 => RegType::REG_LINK,
+        7 => RegType::REG_MULTI_SZ,
+        8 => RegType::REG_RESOURCE_LIST,
+        9 => RegType::REG_FULL_RESOURCE_DESCRIPTOR,
+        10 => RegType::REG_RESOURCE_REQUIREMENTS_LIST,
+        11 => RegType::REG_QWORD,
+        _ => RegType::REG_BINARY,
+    }
+}
+
+fn unescape_reg_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('r') => out.push('\r'),
+                Some('n') => out.push('\n'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_reg_hex(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(u8::from_str_radix(t, 16).with_context(|| format!("bad hex byte '{t}' in .reg"))?);
+    }
+    Ok(out)
+}
+
+fn parse_reg_hive(header: &str) -> Option<(winreg::HKEY, &str)> {
+    use winreg::enums::*;
+    let (root, sub) = header.split_once('\\').unwrap_or((header, ""));
+    let hkey = match root.to_ascii_uppercase().as_str() {
+        "HKEY_CURRENT_USER" | "HKCU" => HKEY_CURRENT_USER,
+        "HKEY_LOCAL_MACHINE" | "HKLM" => HKEY_LOCAL_MACHINE,
+        "HKEY_CLASSES_ROOT" | "HKCR" => HKEY_CLASSES_ROOT,
+        "HKEY_USERS" | "HKU" => HKEY_USERS,
+        _ => return None,
+    };
+    Some((hkey, sub))
+}
+
+/// Split a .reg value line (`@=...` or `"name"=...`) into its unescaped name and raw RHS.
+fn split_reg_assignment(line: &str) -> Option<(String, &str)> {
+    if let Some(rest) = line.strip_prefix('@') {
+        let rest = rest.trim_start();
+        return rest.strip_prefix('=').map(|rhs| (String::new(), rhs.trim()));
+    }
+    if !line.starts_with('"') {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let name = unescape_reg_str(&line[1..i]);
+            let rest = line[i + 1..].trim_start();
+            return rest.strip_prefix('=').map(|rhs| (name, rhs.trim()));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Import a Windows Registry Editor Version 5.00 .reg file natively via Win32 registry APIs
+/// (64-bit view, no `reg.exe` subprocess).
+pub fn import_reg(file: &Path) -> Result<()> {
+    use winreg::enums::*;
+    let text = read_text_auto(file)?;
+    // Unfold backslash line continuations (standard .reg formatting for long hex lines).
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cont = false;
+    for raw in text.lines() {
+        let l = raw.trim_end_matches('\r');
+        if cont {
+            let t = l.trim_start();
+            if let Some(head) = t.strip_suffix('\\') {
+                cur.push_str(head);
+            } else {
+                cur.push_str(t);
+                lines.push(std::mem::take(&mut cur));
+                cont = false;
+            }
+        } else if let Some(head) = l.trim_start().strip_suffix('\\') {
+            if !l.trim_start().starts_with('[') && !l.trim_start().starts_with(';') {
+                cur.push_str(head);
+                cont = true;
+                continue;
+            }
+            lines.push(l.to_string());
+        } else {
+            lines.push(l.to_string());
+        }
+    }
+    if cont && !cur.is_empty() {
+        lines.push(cur);
+    }
+
+    let mut active_key: Option<RegKey> = None;
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') || t.eq_ignore_ascii_case("Windows Registry Editor Version 5.00") || t.eq_ignore_ascii_case("REGEDIT4") {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let inner = &t[1..t.len() - 1];
+            if let Some(del) = inner.strip_prefix('-') {
+                active_key = None;
+                if let Some((hkey, sub)) = parse_reg_hive(del) {
+                    if !sub.is_empty() {
+                        let _ = RegKey::predef(hkey).delete_subkey_all(sub);
+                    }
+                }
+            } else if let Some((hkey, sub)) = parse_reg_hive(inner) {
+                let (k, _) = RegKey::predef(hkey)
+                    .create_subkey_with_flags(sub, KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY)
+                    .with_context(|| format!("create registry key {inner}"))?;
+                active_key = Some(k);
+            } else {
+                active_key = None;
+            }
+            continue;
+        }
+        let Some(ref k) = active_key else { continue };
+        let Some((name, rhs)) = split_reg_assignment(t) else { continue };
+        if rhs == "-" {
+            let _ = k.delete_value(&name);
+        } else if rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2 {
+            let s = unescape_reg_str(&rhs[1..rhs.len() - 1]);
+            let mut bytes: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            k.set_raw_value(&name, &winreg::RegValue { bytes: bytes.into(), vtype: RegType::REG_SZ })
+                .with_context(|| format!("set string value {name}"))?;
+        } else if let Some(h) = rhs.strip_prefix("dword:").or_else(|| rhs.strip_prefix("DWORD:")) {
+            let n = u32::from_str_radix(h.trim(), 16).with_context(|| format!("bad dword '{h}'"))?;
+            k.set_raw_value(&name, &winreg::RegValue { bytes: n.to_le_bytes().to_vec().into(), vtype: RegType::REG_DWORD })
+                .with_context(|| format!("set dword value {name}"))?;
+        } else if let Some(h) = rhs.strip_prefix("hex:").or_else(|| rhs.strip_prefix("HEX:")) {
+            let bytes = parse_reg_hex(h)?;
+            k.set_raw_value(&name, &winreg::RegValue { bytes: bytes.into(), vtype: RegType::REG_BINARY })
+                .with_context(|| format!("set binary value {name}"))?;
+        } else if let Some(rest) = rhs.strip_prefix("hex(").or_else(|| rhs.strip_prefix("HEX(")) {
+            if let Some((num, hex_part)) = rest.split_once("):") {
+                let tn = u32::from_str_radix(num.trim(), 16).with_context(|| format!("bad hex type '{num}'"))?;
+                let bytes = parse_reg_hex(hex_part)?;
+                k.set_raw_value(&name, &winreg::RegValue { bytes: bytes.into(), vtype: reg_type_from_num(tn) })
+                    .with_context(|| format!("set typed value {name}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- backups
 
 /// Save what these targets would delete (keys, values, services, tasks) in a new backup folder
@@ -227,17 +425,21 @@ pub fn prune(root: &Path, now: chrono::DateTime<chrono::Utc>) {
     }
 }
 
-fn system32(exe: &str) -> PathBuf {
-    PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32").join(exe)
-}
-
-/// The steps that put a backup back.
+/// The steps that put a backup back (native registry and Task Scheduler APIs, no reg.exe/schtasks.exe).
 pub fn restore_steps(s: &Saved) -> Vec<crate::sources::Step> {
     s.items
         .iter()
         .map(|i| match i {
-            SavedItem::Reg { file, hklm, label } => crate::sources::Step::Run { exe: system32("reg.exe"), args: vec!["import".into(), file.clone(), "/reg:64".into()], cwd: None, ok_codes: vec![0], elevated: *hklm, label: format!("Restoring {label}"), log: None },
-            SavedItem::Task { path, file } => crate::sources::Step::Run { exe: system32("schtasks.exe"), args: vec!["/create".into(), "/tn".into(), path.clone(), "/xml".into(), file.clone(), "/f".into()], cwd: None, ok_codes: vec![0], elevated: true, label: format!("Restoring the task {path}"), log: None },
+            SavedItem::Reg { file, hklm, label } => crate::sources::Step::ImportReg {
+                file: PathBuf::from(file),
+                elevated: *hklm,
+                label: format!("Restoring {label}"),
+            },
+            SavedItem::Task { path, file } => crate::sources::Step::RegisterTask {
+                path: path.clone(),
+                xml: read_text_auto(Path::new(file)).unwrap_or_default(),
+                label: format!("Restoring the task {path}"),
+            },
         })
         .collect()
 }

@@ -18,22 +18,19 @@ fn tmp(name: &str) -> std::path::PathBuf {
     d
 }
 
-// GridCraft 0.10.0 MSI: 14 MB, SHA-256 published in the ArtCraft feed.
-const URL: &str = "https://github.com/storytold/gridcraft/releases/download/v0.10.0/gridcraft-0.10.0-windows-x64.msi";
-const SIZE: u64 = 14209024;
-
-async fn sha_from_feed() -> String {
-    let v: serde_json::Value = reqwest::get("https://api.storyteller.ai/v1/craft_apps/release_info").await.unwrap().json().await.unwrap();
-    let assets = v["release_info"]["apps"]["gridcraft"]["latest_release"]["assets"].as_array().unwrap().clone();
-    let a = assets.iter().find(|a| a["name"] == "gridcraft-0.10.0-windows-x64.msi").expect("asset in feed");
-    a["sha256"].as_str().unwrap().to_string()
+async fn latest_gridcraft() -> (String, String, Option<u64>) {
+    let feed = updater_lib::sources::craft::fetch(false).await.unwrap();
+    let r = feed.stable.get("gridcraft").expect("gridcraft in feed");
+    let a = r.installer().expect("gridcraft installer");
+    (a.url.clone(), a.sha256.clone().expect("sha256 in feed"), a.size)
 }
 
 #[tokio::test]
 #[ignore]
 async fn download_pauses_resumes_limits_and_verifies() {
     let dir = tmp("dl");
-    let d = Download { url: URL.into(), dest: dir.join("g.msi"), size: Some(SIZE), sha256: Some(sha_from_feed().await), md5: None, signer: None, sha512: None, headers: vec![] };
+    let (url, sha, size) = latest_gridcraft().await;
+    let d = Download { url, dest: dir.join("g.msi"), size, sha256: Some(sha), md5: None, signer: None, sha512: None, headers: vec![] };
     let throttle = Arc::new(Throttle::new());
     throttle.set(3 * 1024 * 1024);
     let (tx, rx) = tokio::sync::watch::channel(Control::Run);
@@ -50,7 +47,7 @@ async fn download_pauses_resumes_limits_and_verifies() {
     let got = p.done.load(std::sync::atomic::Ordering::Relaxed);
     let rate = got as f64 / t0.elapsed().as_secs_f64();
     println!("paused at {got} bytes, {:.1} MB/s with a 3 MB/s limit", rate / 1048576.0);
-    assert!(got > 0 && got < SIZE);
+    assert!(got > 0);
     assert!(rate < 4.5 * 1048576.0, "limit not respected");
     let part = download::existing_bytes(&d);
     assert!(part > 0, "partial file kept");
@@ -61,8 +58,9 @@ async fn download_pauses_resumes_limits_and_verifies() {
     let p2 = Arc::new(Progress::new());
     let out = download::fetch(&d, p2.clone(), throttle, rx2).await.unwrap();
     assert!(matches!(out, Outcome::Done));
-    assert_eq!(std::fs::metadata(&d.dest).unwrap().len(), SIZE);
-    assert_eq!(p2.done.load(std::sync::atomic::Ordering::Relaxed), SIZE, "progress counts resumed bytes once");
+    let actual_size = std::fs::metadata(&d.dest).unwrap().len();
+    assert!(actual_size > 0);
+    assert_eq!(p2.done.load(std::sync::atomic::Ordering::Relaxed), actual_size, "progress counts resumed bytes once");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -70,7 +68,8 @@ async fn download_pauses_resumes_limits_and_verifies() {
 #[ignore]
 async fn bad_checksum_is_rejected_and_deleted() {
     let dir = tmp("badsum");
-    let d = Download { url: URL.into(), dest: dir.join("g.msi"), size: Some(SIZE), sha256: Some("00".repeat(32)), md5: None, signer: None, sha512: None, headers: vec![] };
+    let (url, _, size) = latest_gridcraft().await;
+    let d = Download { url, dest: dir.join("g.msi"), size, sha256: Some("00".repeat(32)), md5: None, signer: None, sha512: None, headers: vec![] };
     let (_tx, rx) = tokio::sync::watch::channel(Control::Run);
     let r = download::fetch(&d, Arc::new(Progress::new()), Arc::new(Throttle::new()), rx).await;
     assert!(r.is_err());

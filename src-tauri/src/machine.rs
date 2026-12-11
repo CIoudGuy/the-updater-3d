@@ -106,8 +106,8 @@ fn ram_mb() -> u64 {
 fn system_ssd() -> Option<bool> {
     use sysinfo::{DiskKind, DiskRefreshKind, Disks};
     let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
-    let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_kind());
-    let d = disks.list().iter().find(|d| d.mount_point().to_string_lossy().to_ascii_uppercase().starts_with(&sys))?;
+    let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_kind()).ok()?;
+    let d = disks.iter().find(|d| d.mount_point().to_string_lossy().to_ascii_uppercase().starts_with(&sys))?;
     match d.kind() {
         DiskKind::SSD => Some(true),
         DiskKind::HDD => Some(false),

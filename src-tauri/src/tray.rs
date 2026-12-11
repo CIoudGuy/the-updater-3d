@@ -1,7 +1,6 @@
 //! Tray icon, its popup window and its right-click menu.
 
 use crate::core::Core;
-use crate::model::AppStatus;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -31,7 +30,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
                 "update_all" => {
-                    let ids: Vec<String> = core.apps().into_iter().filter(|a| a.status == AppStatus::Update).map(|a| a.id).collect();
+                    let ids = crate::core::updatable_ids(&core.apps());
                     for id in ids {
                         let _ = core.enqueue(crate::core::JobRequest::Update { app_id: id, version: None });
                     }

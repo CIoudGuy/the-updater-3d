@@ -217,7 +217,7 @@
   {#if store.status.restartNeeded && hs !== "first"}
     <div class="selfup" in:rise>
       <Dab color="#D9B26A" />
-      <span>Restart your PC to finish installing drivers.</span>
+      <span>Restart your PC to finish installing {store.status.restartReason ?? "updates and drivers"}.</span>
       <button class="lnk" onclick={() => send("restart_pc", {})} title="Restarts in a minute, so you can save your work">Restart in a minute</button>
     </div>
   {/if}

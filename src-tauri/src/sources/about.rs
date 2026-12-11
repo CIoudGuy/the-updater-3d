@@ -81,6 +81,7 @@ pub fn craft(key: &str) -> Option<&'static str> {
         "lightcraft" => "A non-destructive photo editor for developing and adjusting camera photos, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "pdfcraft" => "A tool for viewing, editing and assembling PDF files, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "effectcraft" => "A motion graphics and visual effects app, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
+        "anicraft" => "A 2D vector animation app with timeline keyframes and rigging, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "designcraft" => "A page layout and publishing app for print and digital documents, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "figcraft" => "An interface design app for screens and prototypes, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "wordcraft" => "A word processor for writing and formatting documents, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
@@ -89,8 +90,10 @@ pub fn craft(key: &str) -> Option<&'static str> {
         "cadcraft" => "A computer-aided design and drafting app for technical drawings, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "gridcraft" => "A spreadsheet app for tables, formulas and data analysis, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "texturecraft" => "A 3D texture painting app for painting materials onto models and exporting them for any engine, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
+        "materialcraft" => "A node-based procedural material authoring app for PBR textures and shaders, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "craft-anything" => "Studies how a website, app or game works, then has an AI coding agent build your own version and checks it against the original, from ArtCraft's family of Craft apps, developed in the open on GitHub.",
         "solidcraft" => "A parametric 3D CAD app for sketching and building solid parts on an editable timeline. A community app by Tangency Labs that the ArtCraft Launcher lists, developed in the open on GitHub.",
+        "mailcraft" => "An open source desktop client for email, calendar and contacts. A community app that the ArtCraft Launcher lists, developed in the open on GitHub.",
         "artcraft" => "ArtCraft's own studio app for making images and videos with AI models. Installs per user with its own setup program.",
         _ => return None,
     })

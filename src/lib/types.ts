@@ -63,6 +63,8 @@ export interface AppEntry {
   studio?: boolean | null;
   /** Blender only: "stable" | "lts" | "beta". */
   channel: string | null;
+  /** Active version pin ("4.5.2" exact, or "4.*" / "4.5.*" line pin). */
+  pinned?: string | null;
   /** Human note shown under the version, e.g. "Installs next to 5.2, your 5.2 stays". */
   note: string | null;
   /** Current job for this app, if any. */
@@ -280,6 +282,10 @@ export interface Settings {
   exceptions: Record<string, AutoMode>;
   /** apps and drivers whose updates are turned off: not shown, counted, notified or installed */
   ignored?: string[];
+  /** apps pinned to an exact version ("4.5.2") or release line ("4.*", "4.5.*") */
+  pinned?: Record<string, string>;
+  /** extra folders scanned for portable apps without Start Menu or Desktop shortcuts */
+  portableDirs?: string[];
   keepPreviousVersions: boolean;
   /** bytes per second, 0 = unlimited */
   bandwidthLimit: number;
@@ -356,8 +362,10 @@ export interface Status {
   machine?: string;
   /** How much the app does at once on this PC */
   machineTier?: "low" | "normal" | "high";
-  /** a driver installed since the app started needs a restart to finish */
+  /** a driver or Windows update installed since the app started needs a restart to finish */
   restartNeeded?: boolean;
+  /** what needs the restart: "drivers", "updates", or "updates and drivers" */
+  restartReason?: string | null;
 }
 
 export interface Snapshot {
@@ -415,4 +423,81 @@ export interface BrowsePage {
   categories: { name: string; count: number }[];
   /** entries of this selection with a known release date */
   dated: number;
+}
+
+export interface StartupItem {
+  id: string;
+  name: string;
+  command: string;
+  exe: string | null;
+  publisher: string | null;
+  scope: string;
+  location: string;
+  enabled: boolean;
+  elevated: boolean;
+  isSelf: boolean;
+}
+
+export interface SetupApp {
+  id: string;
+  name: string;
+  source: Source;
+  version: string;
+  installable: boolean;
+}
+
+export interface SetupRules {
+  sources?: Settings["sources"] | null;
+  exceptions: Record<string, AutoMode>;
+  ignored: string[];
+  pinned: Record<string, string>;
+  preReleases: Record<string, boolean>;
+  driverStudio: Record<string, boolean>;
+  portableDirs: string[];
+  craftPrereleases?: boolean | null;
+  blenderChannel?: string | null;
+  blenderKeepPatchVersions?: boolean | null;
+}
+
+export interface SetupImportPreview {
+  exportedAt: string;
+  alreadyInstalled: number;
+  missingInstallable: SetupApp[];
+  missingManual: SetupApp[];
+  ruleCount: number;
+  rules: SetupRules;
+}
+
+export interface DriveUsage {
+  path: string;
+  free: number;
+  total: number;
+  appsBytes: number;
+  appCount: number;
+}
+
+export interface AppSpace {
+  id: string;
+  name: string;
+  code: string;
+  fg: string;
+  bg: string;
+  iconUrl: string | null;
+  version: string;
+  bytes: number;
+  installDir: string | null;
+  canUninstall: boolean;
+}
+
+export interface StorageBreakdown {
+  downloadCache: number;
+  httpCache: number;
+  iconCache: number;
+  snapshotsBytes: number;
+  snapshotsCount: number;
+  backupsBytes: number;
+  backupsCount: number;
+  logsBytes: number;
+  drives: DriveUsage[];
+  largestApps: AppSpace[];
 }

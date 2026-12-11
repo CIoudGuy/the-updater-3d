@@ -81,11 +81,55 @@ pub fn read_program(exe: &Path) -> Option<Program> {
     (!name.trim().is_empty()).then(|| Program { exe: exe.to_path_buf(), name: name.trim().to_string(), company: t.company.trim().to_string(), version })
 }
 
+/// Scan user-configured portable folders (up to 2 subfolders deep) for `.exe` program files,
+/// so portable apps without Start Menu or Desktop shortcuts are discovered automatically.
+pub fn executables_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0 {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if matches!(name.as_str(), "user_data" | "userdata" | "cache" | "logs" | "temp" | "tmp" | "node_modules" | ".git") {
+                        continue;
+                    }
+                    walk(&p, depth - 1, out);
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                let skip = stem.starts_with("unins")
+                    || stem.starts_with("uninstall")
+                    || stem.contains("crashpad")
+                    || stem.contains("crashreporter")
+                    || stem == "elevation_service"
+                    || stem == "notification_helper";
+                if !skip {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        if d.is_dir() {
+            walk(d, 2, &mut out);
+        }
+    }
+    out
+}
+
 /// The program files the shortcuts start and the browsers the web apps were installed by, that
 /// no entry of Windows' list and no app another source lists covers: possible portable copies,
 /// one per folder. `read` reads a program file (`read_program`; tests give their own).
 pub fn candidates(shortcuts: &[Shortcut], entries: &[UninstallEntry], handled: &[Installed], read: &dyn Fn(&Path) -> Option<Program>) -> Vec<UninstallEntry> {
+    candidates_with_exes(shortcuts, &[], entries, handled, read)
+}
+
+/// Like `candidates`, plus extra `.exe` paths found in user-configured portable folders.
+pub fn candidates_with_exes(shortcuts: &[Shortcut], extra_exes: &[PathBuf], entries: &[UninstallEntry], handled: &[Installed], read: &dyn Fn(&Path) -> Option<Program>) -> Vec<UninstallEntry> {
     let mut programs: Vec<PathBuf> = shortcuts.iter().map(|s| s.target.clone()).collect();
+    programs.extend(extra_exes.iter().cloned());
     programs.extend(entries.iter().filter_map(|e| locate::web_app(e).map(|(browser, _)| browser)));
     // What Windows' list covers: folders, program files and names of its apps (not web apps,
     // whose program is the browser's).

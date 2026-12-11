@@ -19,5 +19,9 @@ fn main() {
     if args.iter().any(|a| a == "--render-page") {
         std::process::exit(updater_lib::render::render_main(&args));
     }
+    // ...and as a headless CLI (`--list`, `--updates`, `--check`, `--version`, `--help`).
+    if let Some(cmd) = updater_lib::cli::parse_args(&args) {
+        std::process::exit(updater_lib::cli::run(cmd));
+    }
     updater_lib::run();
 }

@@ -106,7 +106,7 @@ export async function updateSelf() {
 }
 
 export function updateApps(ids: string[]) {
-  const list = ids.map((id) => store.app(id)).filter((a): a is AppEntry => !!a && (a.status === "update"));
+  const list = ids.map((id) => store.app(id)).filter((a): a is AppEntry => !!a && a.status === "update" && !a.manualUrl);
   if (!list.length) return;
   guard(list.map(upd), () => void send("update_apps", { appIds: list.map((a) => a.id) }), "update");
 }

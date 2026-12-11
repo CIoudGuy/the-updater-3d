@@ -116,9 +116,13 @@ async fn get_cached_in(dir: &std::path::Path, url: &str, headers: &[(&str, &str)
                 return Ok(Fetched { body, fresh: true });
             }
             if !status.is_success() {
-                if let Ok(body) = std::fs::read(&body_path) {
-                    log::warn!("{url}: HTTP {status}, using cached copy");
-                    return Ok(Fetched { body, fresh: false });
+                // Permanent removal (404/410) must not silently serve a stale cached feed forever.
+                let permanent = matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE);
+                if !permanent {
+                    if let Ok(body) = std::fs::read(&body_path) {
+                        log::warn!("{url}: HTTP {status}, using cached copy");
+                        return Ok(Fetched { body, fresh: false });
+                    }
                 }
                 bail!("HTTP {status} from {url}");
             }
@@ -182,6 +186,48 @@ pub async fn online() -> bool {
     let probe = |url: &'static str| async move { CLIENT.head(url).timeout(Duration::from_secs(4)).send().await.is_ok() };
     let (a, b, c) = tokio::join!(probe("https://cdn-ffc.oobesaas.adobe.com/"), probe("https://api.github.com/"), probe("https://download.blender.org/"));
     a || b || c
+}
+
+/// Remove cached HTTP responses older than `max_age` so the cache folder stays bounded.
+pub fn prune_cache(dir: &std::path::Path, max_age: Duration) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let now = chrono::Utc::now().timestamp();
+    let limit = max_age.as_secs() as i64;
+    let mut freed = 0u64;
+    let mut stems = std::collections::HashSet::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            stems.insert(stem.to_string());
+        }
+    }
+    for stem in stems {
+        let meta_path = dir.join(format!("{stem}.json"));
+        let body_path = dir.join(format!("{stem}.body"));
+        let age = std::fs::read(&meta_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Meta>(&b).ok())
+            .map(|m| now - m.fetched)
+            .or_else(|| {
+                std::fs::metadata(&body_path)
+                    .or_else(|_| std::fs::metadata(&meta_path))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() as i64)
+            })
+            .unwrap_or(0);
+        if age > limit {
+            for p in [&body_path, &meta_path] {
+                if let Ok(m) = std::fs::metadata(p) {
+                    if std::fs::remove_file(p).is_ok() {
+                        freed += m.len();
+                    }
+                }
+            }
+        }
+    }
+    freed
 }
 
 /// Download a small icon to the icon cache once; returns the local path.
@@ -300,6 +346,36 @@ mod tests {
         }
         let f = get_cached_in(&dir, gone, &[], Duration::ZERO).await.unwrap();
         assert_eq!((f.body.as_slice(), f.fresh), (b"kept".as_slice(), false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_404_response_does_not_silently_return_stale_cache_and_prune_removes_old_entries() {
+        let dir = std::env::temp_dir().join(format!("updater-http-404-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/gone.json");
+        let k = key(&url, "");
+        std::fs::write(dir.join(format!("{k}.body")), b"stale-old-feed").unwrap();
+        std::fs::write(
+            dir.join(format!("{k}.json")),
+            serde_json::to_vec(&Meta { url: url.clone(), etag: None, last_modified: None, fetched: 1 }).unwrap(),
+        )
+        .unwrap();
+        assert!(get_cached_in(&dir, &url, &[], Duration::ZERO).await.is_err());
+        let freed = prune_cache(&dir, Duration::from_secs(60));
+        assert!(freed > 0);
+        assert!(!dir.join(format!("{k}.body")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

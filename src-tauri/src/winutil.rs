@@ -460,19 +460,108 @@ fn write_png(out: &Path, w: u32, h: u32, rgba: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// State of a Windows service from `sc query`: Some(true) running, Some(false) stopped, None missing.
+/// State of a Windows service through the Service Control Manager (no sc.exe):
+/// Some(true) running/starting, Some(false) stopped/other, None missing.
 pub fn service_running(name: &str) -> Option<bool> {
-    let out = cmd("sc.exe").args(["query", name]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let l = line.trim();
-        if l.starts_with("STATE") {
-            // "STATE              : 4  RUNNING"
-            let num = l.split(':').nth(1)?.trim().split_whitespace().next()?;
-            return Some(num == "4" || num == "2");
-        }
+    use windows::Win32::System::Services::*;
+    let svc_name = HSTRING::from(name);
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).ok()?;
+        let svc = OpenServiceW(scm, &svc_name, SERVICE_QUERY_STATUS);
+        let res = match svc {
+            Ok(h) => {
+                let mut status = SERVICE_STATUS::default();
+                let ok = QueryServiceStatus(h, &mut status).is_ok();
+                let _ = CloseServiceHandle(h);
+                ok.then(|| status.dwCurrentState == SERVICE_RUNNING || status.dwCurrentState == SERVICE_START_PENDING)
+            }
+            Err(_) => None,
+        };
+        let _ = CloseServiceHandle(scm);
+        res
     }
-    None
+}
+
+/// Start a Windows service through the Service Control Manager (no sc.exe).
+/// Already running counts as done.
+pub fn service_start(name: &str) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, WIN32_ERROR};
+    use windows::Win32::System::Services::*;
+    let svc_name = HSTRING::from(name);
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map_err(|e| anyhow::anyhow!("OpenSCManager: {e}"))?;
+        let svc = OpenServiceW(scm, &svc_name, SERVICE_START | SERVICE_QUERY_STATUS);
+        let res = match svc {
+            Ok(h) => {
+                let r = match StartServiceW(h, None) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.code() == WIN32_ERROR(ERROR_SERVICE_ALREADY_RUNNING.0).to_hresult() => Ok(()),
+                    Err(e) => Err(anyhow::anyhow!("Could not start the service {name}: {e}")),
+                };
+                let _ = CloseServiceHandle(h);
+                r
+            }
+            Err(e) => Err(anyhow::anyhow!("Could not open the service {name}: {e}")),
+        };
+        let _ = CloseServiceHandle(scm);
+        res
+    }
+}
+
+/// Stop a Windows service through the Service Control Manager (no sc.exe).
+/// Already stopped or missing counts as done.
+pub fn service_stop(name: &str) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, WIN32_ERROR};
+    use windows::Win32::System::Services::*;
+    let svc_name = HSTRING::from(name);
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map_err(|e| anyhow::anyhow!("OpenSCManager: {e}"))?;
+        let svc = OpenServiceW(scm, &svc_name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+        let res = match svc {
+            Ok(h) => {
+                let mut status = SERVICE_STATUS::default();
+                let r = match ControlService(h, SERVICE_CONTROL_STOP, &mut status) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.code() == WIN32_ERROR(ERROR_SERVICE_NOT_ACTIVE.0).to_hresult() => Ok(()),
+                    Err(e) => Err(anyhow::anyhow!("Could not stop the service {name}: {e}")),
+                };
+                let _ = CloseServiceHandle(h);
+                r
+            }
+            Err(e) if e.code() == WIN32_ERROR(ERROR_SERVICE_DOES_NOT_EXIST.0).to_hresult() => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("Could not open the service {name}: {e}")),
+        };
+        let _ = CloseServiceHandle(scm);
+        res
+    }
+}
+
+/// Stop and delete a Windows service through the Service Control Manager (no sc.exe).
+/// Missing or already marked for deletion counts as done.
+pub fn service_delete(name: &str) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, WIN32_ERROR};
+    use windows::Win32::System::Services::*;
+    let _ = service_stop(name);
+    let svc_name = HSTRING::from(name);
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map_err(|e| anyhow::anyhow!("OpenSCManager: {e}"))?;
+        let svc = OpenServiceW(scm, &svc_name, 0x0001_0000 /* DELETE */);
+        let res = match svc {
+            Ok(h) => {
+                let r = match DeleteService(h) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.code() == WIN32_ERROR(ERROR_SERVICE_MARKED_FOR_DELETE.0).to_hresult() => Ok(()),
+                    Err(e) => Err(anyhow::anyhow!("Could not remove the service {name}: {e}")),
+                };
+                let _ = CloseServiceHandle(h);
+                r
+            }
+            Err(e) if e.code() == WIN32_ERROR(ERROR_SERVICE_DOES_NOT_EXIST.0).to_hresult() => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("Could not open the service {name}: {e}")),
+        };
+        let _ = CloseServiceHandle(scm);
+        res
+    }
 }
 
 /// Split a Windows command line into the program and its arguments (CommandLineToArgvW rules).
@@ -691,6 +780,62 @@ pub fn run_task(name: &str) -> bool {
     with_task_service(|svc| unsafe { svc.GetFolder(&windows::core::BSTR::from("\\"))?.GetTask(&windows::core::BSTR::from(name))?.Run(&VARIANT::default()) }).is_ok()
 }
 
+/// Split a task path ("\Vendor\Updater" or "The Updater 3D Helper") into its folder and name.
+pub fn split_task_path(path: &str) -> (&str, &str) {
+    let t = path.trim();
+    match t.rsplit_once('\\') {
+        Some(("", name)) => ("\\", name),
+        Some((dir, name)) => (dir, name),
+        None => ("\\", t),
+    }
+}
+
+/// Register (or replace) a scheduled task from its XML through Task Scheduler COM (no schtasks.exe).
+pub fn register_task(path: &str, xml: &str) -> anyhow::Result<()> {
+    use windows::core::BSTR;
+    use windows::Win32::System::TaskScheduler::{TASK_CREATE_OR_UPDATE, TASK_LOGON_NONE};
+    use windows::Win32::System::Variant::VARIANT;
+    let (dir, name) = split_task_path(path);
+    if name.is_empty() {
+        anyhow::bail!("Empty task name");
+    }
+    with_task_service(|svc| unsafe {
+        let folder = match svc.GetFolder(&BSTR::from(dir)) {
+            Ok(f) => f,
+            Err(_) => {
+                // Create nested task folders as needed ("\Vendor\Sub").
+                let mut cur = svc.GetFolder(&BSTR::from("\\"))?;
+                for seg in dir.split('\\').filter(|s| !s.is_empty()) {
+                    cur = match cur.GetFolder(&BSTR::from(seg)) {
+                        Ok(f) => f,
+                        Err(_) => cur.CreateFolder(&BSTR::from(seg), &VARIANT::default())?,
+                    };
+                }
+                cur
+            }
+        };
+        let none = VARIANT::default();
+        folder.RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_NONE, &none)?;
+        Ok(())
+    })
+    .map_err(|e| anyhow::anyhow!("Could not register the task {path}: {e}"))
+}
+
+/// Delete a scheduled task through Task Scheduler COM (no schtasks.exe). Missing counts as done.
+pub fn delete_task(path: &str) -> anyhow::Result<()> {
+    use windows::core::BSTR;
+    let (dir, name) = split_task_path(path);
+    if name.is_empty() {
+        anyhow::bail!("Empty task name");
+    }
+    match with_task_service(|svc| unsafe { svc.GetFolder(&BSTR::from(dir))?.DeleteTask(&BSTR::from(name), 0) }) {
+        Ok(()) => Ok(()),
+        // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003) => Ok(()),
+        Err(e) => Err(anyhow::anyhow!("Could not remove the task {path}: {e}")),
+    }
+}
+
 /// The signer's name ("Adobe Inc.") when Windows trusts the file's Authenticode signature (the
 /// check behind "Verified publisher"), for downloads whose vendor publishes no checksum.
 pub fn authenticode_signer(file: &Path) -> Option<String> {
@@ -844,21 +989,17 @@ pub fn driver_store_folder(inf: &str) -> Option<PathBuf> {
 }
 
 /// Bring a window to the front: restored when minimized, then made the foreground window.
-/// Windows lets a program take the front only when it had the last key or click, so a press of
-/// F24 (a key no keyboard has, which no app acts on) comes first. The admin helper does it for
-/// an installer it started: one started by its scheduled task opens behind everything else, and
-/// this app can not do it for a program with admin rights. True when the window is in front now.
+/// If Windows denies focus stealing (e.g. background helper), the caller flashes its taskbar icon.
+/// True when the window is in front now.
 pub fn bring_to_front(hwnd: isize) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_F24};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
     let h = HWND(hwnd as *mut core::ffi::c_void);
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        keybd_event(VK_F24.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(VK_F24.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
         GetForegroundWindow() == h
     }
@@ -1030,6 +1171,15 @@ mod tests {
         let env = std::env::var("PROCESSOR_ARCHITEW6432").or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE")).unwrap_or_default();
         assert_eq!(super::native_arch(), if env.eq_ignore_ascii_case("ARM64") { "arm64" } else { "x64" });
     }
+
+    #[test]
+    fn native_scm_and_task_paths_work_without_cli_tools() {
+        assert_eq!(service_running("EventLog"), Some(true));
+        assert_eq!(service_running("TheUpdater3DNonExistentService999"), None);
+        assert_eq!(split_task_path("The Updater 3D Helper"), ("\\", "The Updater 3D Helper"));
+        assert_eq!(split_task_path("\\Vendor\\Sub\\Updater"), ("\\Vendor\\Sub", "Updater"));
+        assert_eq!(split_task_path("\\RootTask"), ("\\", "RootTask"));
+    }
 }
 
 // ---------------------------------------------------------------- installer process trees
@@ -1056,7 +1206,7 @@ impl InstallerJob {
         }
     }
 
-    /// Put a process (started suspended) into the job.
+    /// Put a newly started process into the job.
     pub fn add(&self, child: &std::process::Child) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::System::JobObjects::AssignProcessToJobObject;
@@ -1084,30 +1234,6 @@ impl Drop for InstallerJob {
             let _ = windows::Win32::Foundation::CloseHandle(self.0);
         }
     }
-}
-
-/// Start the threads of a process created suspended.
-pub fn resume_process(pid: u32) -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-    let mut resumed = false;
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return false };
-        let mut te = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut more = Thread32First(snap, &mut te).is_ok();
-        while more {
-            if te.th32OwnerProcessID == pid {
-                if let Ok(t) = OpenThread(THREAD_SUSPEND_RESUME, false, te.th32ThreadID) {
-                    resumed |= ResumeThread(t) != u32::MAX;
-                    let _ = CloseHandle(t);
-                }
-            }
-            more = Thread32Next(snap, &mut te).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    resumed
 }
 
 /// Give memory the app no longer uses back to Windows: compact the heap and empty the working

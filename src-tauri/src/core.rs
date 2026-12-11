@@ -596,6 +596,7 @@ fn step_detail(step: &sources::Step, files: Option<usize>) -> String {
         Step::RemovePackage { .. } => "Windows is removing the app package".into(),
         Step::Leftover { label, .. } => label.clone(),
         Step::ReplacePortable { .. } => "Replacing its program files, keeping its data".into(),
+        Step::CloseProcesses { label, .. } | Step::ServiceControl { label, .. } | Step::RegisterTask { label, .. } | Step::DeleteTask { label, .. } | Step::ImportReg { label, .. } | Step::SetStartupApproved { label, .. } => label.clone(),
     }
 }
 
@@ -827,6 +828,7 @@ impl Core {
             machine: crate::machine::this().line(),
             machine_tier: crate::machine::this().tier,
             restart_needed: false,
+            restart_reason: None,
         });
         core.restore_queue();
         core
@@ -886,6 +888,10 @@ impl Core {
         let freed = download::trim_cache(&paths::downloads(), &keep, self.settings.read().keep_previous_versions);
         if freed > 0 {
             log::info!("deleted {} of old installers from the download cache", fmt_bytes(freed));
+        }
+        let http_freed = crate::http::prune_cache(&paths::http_cache(), Duration::from_secs(30 * 24 * 3600));
+        if http_freed > 0 {
+            log::info!("pruned {} of stale HTTP cache entries", fmt_bytes(http_freed));
         }
     }
 
@@ -1070,10 +1076,11 @@ impl Core {
         let running = procs::list();
         let sizes = self.adobe_sizes.lock().clone();
         let recorded = self.persisted.lock().updated_at.clone();
-        let driver_list: Vec<drivers::Found> = if self.settings.read().sources.drivers { self.drivers.lock().found.clone() } else { vec![] };
-        let ignored = self.settings.read().ignored.clone();
-        let pre = self.settings.read().pre_releases.clone();
-        let craft_pre = self.settings.read().craft_prereleases;
+        let (driver_list, ignored, pinned, pre, craft_pre) = {
+            let s = self.settings.read();
+            let dl = if s.sources.drivers { self.drivers.lock().found.clone() } else { vec![] };
+            (dl, s.ignored.clone(), s.pinned.clone(), s.pre_releases.clone(), s.craft_prereleases)
+        };
         let gh = self.ghapps.read().clone();
         let cf = self.craft.read().clone();
         let tf = self.tools.read().clone();
@@ -1157,6 +1164,7 @@ impl Core {
                 // Only for copies the Store updates: a sideloaded app package is updated here.
                 store_url: i.store.as_ref().filter(|_| i.read_only).map(|s| s.page_url()),
                 channel: i.channel.clone(),
+                pinned: pinned.get(&i.id).cloned(),
                 manual_url: gh_feed.filter(|_| has_update).and_then(|f| ghapps::manual_page(i, f, pre.get(&i.id).copied())),
                 github: gh_feed.and_then(|f| f.get(&i.id)).map(|(t, _)| t.repo.clone()),
                 is_self: false,
@@ -1198,6 +1206,7 @@ impl Core {
             out.push(d);
         }
         skip_ignored(&mut out, &ignored);
+        skip_pinned(&mut out, &pinned);
         out
     }
 
@@ -1224,7 +1233,8 @@ impl Core {
                 v.extend(tools::scan(&un, &PathBuf::from(&s.godot_install_dir)));
             }
             if s.sources.other {
-                let found = other::scan(&un, &v, of.as_deref());
+                let extra: Vec<PathBuf> = s.portable_dirs.iter().map(PathBuf::from).collect();
+                let found = other::scan_with_portable_dirs(&un, &v, of.as_deref(), &extra);
                 v.extend(found);
             }
             // Leftover registrations whose files are gone are not installed apps (Adobe kept
@@ -1490,9 +1500,12 @@ impl Core {
         drivers::save(&drivers::saved_file(), &saved);
         if restart {
             let first = !self.status().restart_needed;
-            self.set_status(|s| s.restart_needed = true);
+            let what = if sources::winupdate::is_windows(id) { "updates" } else { "drivers" };
+            self.set_status(|s| {
+                s.restart_needed = true;
+                s.restart_reason = Some(merge_restart_reason(s.restart_reason.as_deref(), what));
+            });
             if first {
-                let what = if sources::winupdate::is_windows(id) { "updates" } else { "drivers" };
                 self.notify(&format!("Restart to finish installing {what}"), "Open The Updater 3D to restart now, or restart later yourself.", Target::Home);
             }
         }
@@ -1501,8 +1514,9 @@ impl Core {
 
     /// Restart the PC in a minute (Windows shows its own notice; `shutdown /a` stops it).
     pub fn restart_pc(&self) -> Result<()> {
+        let what = self.status().restart_reason.unwrap_or_else(|| "updates and drivers".into());
         let mut c = winutil::cmd("shutdown.exe");
-        c.args(["/r", "/t", "60", "/c", "The Updater 3D: restarting to finish installing drivers. Save your work."]);
+        c.args(["/r", "/t", "60", "/c", &format!("The Updater 3D: restarting to finish installing {what}. Save your work.")]);
         let out = c.output()?;
         if !out.status.success() {
             return Err(anyhow!("Windows did not start the restart (exit code {})", out.status.code().unwrap_or(-1)));
@@ -1882,11 +1896,12 @@ impl Core {
             }
         };
         let prev_other = self.other.read().clone();
+        let extra_portable: Vec<PathBuf> = settings.portable_dirs.iter().map(PathBuf::from).collect();
         let other_f = async {
             if !settings.sources.other {
                 return None;
             }
-            match other::fetch(&catalog_apps(&installed), prev_other.as_deref()).await {
+            match other::fetch_with_portable_dirs(&catalog_apps(&installed), prev_other.as_deref(), &extra_portable).await {
                 Ok(f) => Some(Arc::new(f)),
                 Err(e) => {
                     log::warn!("other apps: {e:#}");
@@ -2199,12 +2214,13 @@ impl Core {
         let settings = self.settings.read().clone();
         self.rescan().await;
         let installed = self.st.lock().installed.clone();
+        let extra_portable: Vec<PathBuf> = settings.portable_dirs.iter().map(PathBuf::from).collect();
         let (a, c, b, t, o) = tokio::join!(
             async { if settings.sources.adobe { adobe::fetch_catalog().await.ok() } else { None } },
             async { if settings.sources.craft { craft::fetch(settings.craft_prereleases).await.ok() } else { None } },
             async { if settings.sources.blender { blender::fetch(&installed, settings.blender_channel == "beta").await.ok() } else { None } },
             async { if settings.sources.tools { tools::fetch(&installed).await.ok() } else { None } },
-            async { if settings.sources.other { other::fetch(&catalog_apps(&installed), None).await.ok() } else { None } },
+            async { if settings.sources.other { other::fetch_with_portable_dirs(&catalog_apps(&installed), None, &extra_portable).await.ok() } else { None } },
         );
         let g = if settings.sources.other { Some(Arc::new(ghapps::fetch(&installed).await)) } else { None };
         crate::http::PREFER_CACHE.store(false, Ordering::Relaxed);
@@ -2258,7 +2274,8 @@ impl Core {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let installed = self.st.lock().installed.clone();
             let prev = self.other.read().clone();
-            if let Ok(f) = other::fetch(&catalog_apps(&installed), prev.as_deref()).await {
+            let extra: Vec<PathBuf> = self.settings.read().portable_dirs.iter().map(PathBuf::from).collect();
+            if let Ok(f) = other::fetch_with_portable_dirs(&catalog_apps(&installed), prev.as_deref(), &extra).await {
                 *self.other.write() = Some(Arc::new(f));
                 self.emit("catalog_changed", ());
                 self.clone().cache_other_icons(None).await;
@@ -3367,12 +3384,8 @@ impl Core {
             if left.is_empty() {
                 return;
             }
-            // Still running: it runs as admin, so only the admin helper can end it.
-            let mut args = vec!["/F".to_string()];
-            for p in &left {
-                args.extend(["/PID".to_string(), p.to_string()]);
-            }
-            let step = sources::Step::Run { exe: PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("taskkill.exe"), args, cwd: None, ok_codes: vec![0, 128], elevated: true, label: "Closing apps".into(), log: None };
+            // Still running: it runs as admin, so only the admin helper can end it (native Win32, no taskkill.exe).
+            let step = sources::Step::CloseProcesses { pids: left, label: "Closing apps".into() };
             let silent = me.settings.read().silent_elevation;
             let ended = matches!(me.elevator.run(step, silent).await, Ok(r) if r.ok);
             if !ended {
@@ -4478,22 +4491,15 @@ impl Core {
             let changed: Vec<String> = new.pre_releases.keys().chain(old.pre_releases.keys()).filter(|k| new.pre_releases.get(*k) != old.pre_releases.get(*k)).cloned().collect();
             self.pre_releases_changed(changed);
         }
-        // The user chose Game Ready or Studio for a card: the driver check picks its driver again.
-        if new.driver_studio != old.driver_studio {
+        // The user chose Game Ready or Studio for a card, or turned Drivers back on.
+        let (rescan, emit_apps_now, check_drivers_now) = settings_effects(&old, &new);
+        if check_drivers_now {
             let me = self.clone();
             tauri::async_runtime::spawn(async move { me.check_drivers().await });
         }
-        let rescan = new.sources.adobe != old.sources.adobe
-            || new.sources.craft != old.sources.craft
-            || new.sources.blender != old.sources.blender
-            || new.sources.tools != old.sources.tools
-            || new.sources.other != old.sources.other
-            || new.godot_install_dir != old.godot_install_dir
-            || new.blender_channel != old.blender_channel
-            || new.blender_keep_patch_versions != old.blender_keep_patch_versions
-            || new.craft_prereleases != old.craft_prereleases
-            || new.blender_install_dir != old.blender_install_dir
-            || new.language != old.language;
+        if emit_apps_now {
+            self.emit_apps();
+        }
         if rescan {
             let me = self.clone();
             tauri::async_runtime::spawn(async move {
@@ -5083,6 +5089,55 @@ fn skip_ignored(apps: &mut [AppEntry], ignored: &std::collections::BTreeSet<Stri
     }
 }
 
+/// Updates held back by a user's version pin ("4.5.2" exact or "4.*" major line).
+fn skip_pinned(apps: &mut [AppEntry], pinned: &std::collections::BTreeMap<String, String>) {
+    for a in apps.iter_mut() {
+        let Some(pin) = pinned.get(&a.id) else { continue };
+        if a.status == AppStatus::Update {
+            if let Some(latest) = a.latest.as_deref() {
+                if !sources::version_allowed_by_pin(pin, latest) {
+                    a.status = AppStatus::Current;
+                    a.update_size = None;
+                    a.note = Some(format!("Pinned to {pin} ({latest} held back)"));
+                }
+            }
+        }
+    }
+}
+
+/// Apps eligible for "Update all" (excludes BIOS and other manual-only entries).
+pub fn updatable_ids(apps: &[AppEntry]) -> Vec<String> {
+    apps.iter().filter(|a| a.status == AppStatus::Update && a.manual_url.is_none()).map(|a| a.id.clone()).collect()
+}
+
+/// Combine restart reasons ("drivers", "updates") cleanly into one phrase.
+fn merge_restart_reason(current: Option<&str>, added: &str) -> String {
+    match current {
+        None => added.to_string(),
+        Some(c) if c == added || c == "updates and drivers" => c.to_string(),
+        Some(_) => "updates and drivers".to_string(),
+    }
+}
+
+/// Side effects needed when settings change: (full rescan, emit apps now, re-check drivers).
+fn settings_effects(old: &Settings, new: &Settings) -> (bool, bool, bool) {
+    let rescan = new.sources.adobe != old.sources.adobe
+        || new.sources.craft != old.sources.craft
+        || new.sources.blender != old.sources.blender
+        || new.sources.tools != old.sources.tools
+        || new.sources.other != old.sources.other
+        || new.godot_install_dir != old.godot_install_dir
+        || new.blender_channel != old.blender_channel
+        || new.blender_keep_patch_versions != old.blender_keep_patch_versions
+        || new.craft_prereleases != old.craft_prereleases
+        || new.blender_install_dir != old.blender_install_dir
+        || new.portable_dirs != old.portable_dirs
+        || new.language != old.language;
+    let emit_apps = new.ignored != old.ignored || new.pinned != old.pinned || new.sources.drivers != old.sources.drivers;
+    let check_drivers = new.driver_studio != old.driver_studio || (new.sources.drivers && !old.sources.drivers);
+    (rescan, emit_apps, check_drivers)
+}
+
 /// What automatic mode installs by itself. Not drivers: they ask for admin rights and some
 /// restart the screen. Never Windows' own updates: Windows installs them itself, on its own
 /// schedule. A game or a release that only downloads from its page is updated there.
@@ -5124,6 +5179,7 @@ fn driver_app(e: &DriverEntry, status: AppStatus, installable: bool, updated_at:
         pre_channel: e.pre_channel,
         studio: e.studio,
         channel: None,
+        pinned: None,
         note: e.note.clone(),
         job_id,
     }
@@ -5736,6 +5792,28 @@ mod job_fix_tests {
         assert_eq!((apps[0].status, apps[0].update_size, apps[0].latest.as_deref()), (crate::model::AppStatus::Current, None, Some("25.0")));
         assert!(apps[0].note.as_deref().unwrap().contains("turned off"));
         assert_eq!(apps[1].status, crate::model::AppStatus::Update, "other apps are left alone");
+    }
+
+    #[test]
+    fn update_all_skips_manual_only_entries_and_settings_changes_refresh_ui() {
+        let auto = crate::model::DriverEntry { id: "driver:nvidia:1".into(), name: "GPU".into(), kind: "Graphics".into(), maker: "NVIDIA".into(), source: "nvidia".into(), version: "1.0".into(), latest: Some("2.0".into()), status: crate::model::AppStatus::Update, size: Some(1), date: None, notes_url: None, vendor_url: None, note: None, notes: vec![], pre_channel: None, studio: None, folder: None };
+        let bios = crate::model::DriverEntry { id: "driver:bios".into(), name: "BIOS".into(), kind: "BIOS".into(), vendor_url: Some("https://www.gigabyte.com/support".into()), ..auto.clone() };
+        let apps = vec![
+            super::driver_app(&auto, crate::model::AppStatus::Update, true, None, None),
+            super::driver_app(&bios, crate::model::AppStatus::Update, false, None, None),
+        ];
+        assert_eq!(super::updatable_ids(&apps), vec!["driver:nvidia:1"]);
+        assert_eq!(super::merge_restart_reason(None, "updates"), "updates");
+        assert_eq!(super::merge_restart_reason(Some("updates"), "updates"), "updates");
+        assert_eq!(super::merge_restart_reason(Some("updates"), "drivers"), "updates and drivers");
+        let old = crate::model::Settings::default();
+        let mut with_ignored = old.clone();
+        with_ignored.ignored.insert("other:7zip.7zip".into());
+        assert_eq!(super::settings_effects(&old, &with_ignored), (false, true, false));
+        let mut drivers_off = old.clone();
+        drivers_off.sources.drivers = false;
+        assert_eq!(super::settings_effects(&old, &drivers_off), (false, true, false));
+        assert_eq!(super::settings_effects(&drivers_off, &old), (false, true, true));
     }
     use crate::elevate::StepResult;
     use crate::model::JobKind;

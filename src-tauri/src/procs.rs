@@ -16,7 +16,7 @@ pub struct Proc {
     pub memory: u64,
 }
 
-static SYS: Lazy<Mutex<System>> = Lazy::new(|| Mutex::new(System::new()));
+static SYS: Lazy<Mutex<System>> = Lazy::new(|| Mutex::new(System::new().expect("sysinfo")));
 static CACHE: Lazy<Mutex<Option<(std::time::Instant, Vec<Proc>)>>> = Lazy::new(|| Mutex::new(None));
 
 /// Running processes, refreshed at most every 1.5 s (listing them is the slow part of a redraw).

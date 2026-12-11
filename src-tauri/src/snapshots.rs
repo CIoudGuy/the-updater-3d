@@ -318,22 +318,9 @@ pub fn put_back(root: &Path, s: &Saved, import_key: impl Fn(&Path) -> Result<()>
     Ok(n)
 }
 
-/// `reg import` of a saved key (HKEY_CURRENT_USER: no admin rights).
+/// Import a saved key natively via Win32 registry APIs (HKEY_CURRENT_USER: no admin rights, no reg.exe).
 pub fn import_reg(file: &Path) -> Result<()> {
-    let reg = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("reg.exe");
-    let mut c = std::process::Command::new(reg);
-    c.arg("import").arg(file);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
-    let out = c.output().context("run reg import")?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(anyhow!("reg import {}: {}", file.display(), String::from_utf8_lossy(&out.stderr).trim()))
-    }
+    crate::uninstall::backup::import_reg(file)
 }
 
 #[cfg(test)]

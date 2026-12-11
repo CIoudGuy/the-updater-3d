@@ -349,23 +349,14 @@ pub fn installer_child(image: &Path, installer: &Path, roots: &[PathBuf]) -> boo
 /// and exit first would otherwise be checked before they are done. While it runs, `on_procs`
 /// gets the exe names of the other programs in the job whenever they change.
 fn run_tracked(step: &Step, exe: &Path, mut c: std::process::Command, on_procs: &(dyn Fn(Vec<String>) + Sync)) -> Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
     use std::process::Stdio;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     let t0 = std::time::Instant::now();
     let job = winutil::InstallerJob::new();
-    let suspended = job.is_some();
-    if suspended {
-        // Suspended until it is in the job, so nothing it starts escapes the job.
-        c.creation_flags(winutil::CREATE_NO_WINDOW | CREATE_SUSPENDED);
-    }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().with_context(|| format!("Could not start {}", exe.display()))?;
+    let child = c.spawn().with_context(|| format!("Could not start {}", exe.display()))?;
+    // Assign right after spawn (no CREATE_SUSPENDED + thread enumeration, which AV heuristics
+    // confuse with process hollowing).
     let job = job.filter(|j| j.add(&child));
-    if suspended && !winutil::resume_process(child.id()) {
-        let _ = child.kill();
-        bail!("Could not start {}", exe.display());
-    }
     let root = child.id();
     let me = std::process::id();
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -504,6 +495,39 @@ pub fn execute_with(step: &Step, on_procs: &(dyn Fn(Vec<String>) + Sync)) -> Ste
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, String::new())),
                 Err(e) => Err(anyhow!("Could not delete HKCU\\{path}: {e}")),
             }
+        }
+        Step::CloseProcesses { pids, .. } => {
+            for &pid in pids {
+                winutil::kill_process(pid);
+            }
+            Ok((None, String::new()))
+        }
+        Step::ServiceControl { name, start, .. } => {
+            if *start {
+                winutil::service_start(name)?;
+            } else {
+                winutil::service_stop(name)?;
+            }
+            Ok((None, String::new()))
+        }
+        Step::RegisterTask { path, xml, .. } => {
+            if xml.trim().is_empty() {
+                bail!("Task XML for {path} is missing");
+            }
+            winutil::register_task(path, xml)?;
+            Ok((None, String::new()))
+        }
+        Step::DeleteTask { path, .. } => {
+            winutil::delete_task(path)?;
+            Ok((None, String::new()))
+        }
+        Step::ImportReg { file, .. } => {
+            crate::uninstall::backup::import_reg(file)?;
+            Ok((None, String::new()))
+        }
+        Step::SetStartupApproved { hive, subkey, name, enabled, .. } => {
+            crate::startup::apply_approved(*hive, subkey, name, *enabled)?;
+            Ok((None, String::new()))
         }
     })();
     match r {
@@ -935,16 +959,12 @@ pub fn task_exists() -> bool {
 }
 
 /// Steps that register (or remove) the scheduled task used for prompt-free installs.
+/// Uses Task Scheduler COM directly (no schtasks.exe).
 pub fn task_steps(enable: bool) -> Result<Vec<Step>> {
     if !enable {
-        return Ok(vec![Step::Run {
-            exe: PathBuf::from("schtasks.exe"),
-            args: vec!["/Delete".into(), "/TN".into(), TASK_NAME.into(), "/F".into()],
-            cwd: None,
-            ok_codes: vec![0, 1],
-            elevated: true,
+        return Ok(vec![Step::DeleteTask {
+            path: TASK_NAME.into(),
             label: "Turning off prompt-free installs".into(),
-            log: None,
         }]);
     }
     let exe = std::env::current_exe()?;
@@ -971,7 +991,7 @@ pub fn task_steps(enable: bool) -> Result<Vec<Step>> {
     <StartWhenAvailable>false</StartWhenAvailable>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
+    <Hidden>false</Hidden>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
@@ -985,21 +1005,10 @@ pub fn task_steps(enable: bool) -> Result<Vec<Step>> {
         sid = sid,
         exe = exe.display().to_string().replace('&', "&amp;").replace('<', "&lt;")
     );
-    let file = paths::data_dir().join("helper-task.xml");
-    // schtasks wants UTF-16 for XML with that declaration.
-    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
-    for u in xml.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    std::fs::write(&file, bytes)?;
-    Ok(vec![Step::Run {
-        exe: PathBuf::from("schtasks.exe"),
-        args: vec!["/Create".into(), "/TN".into(), TASK_NAME.into(), "/XML".into(), file.to_string_lossy().into(), "/F".into()],
-        cwd: None,
-        ok_codes: vec![0],
-        elevated: true,
+    Ok(vec![Step::RegisterTask {
+        path: TASK_NAME.into(),
+        xml,
         label: "Turning on prompt-free installs".into(),
-        log: None,
     }])
 }
 

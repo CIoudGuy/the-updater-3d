@@ -38,7 +38,7 @@ pub fn update_apps(core: C<'_>, app_ids: Vec<String>) -> Res<()> {
 pub fn update_all(core: C<'_>) -> Res<()> {
     let c = core.inner();
     // A BIOS is updated from its maker's page, not here.
-    let ids: Vec<String> = c.apps().into_iter().filter(|a| a.status == AppStatus::Update && a.manual_url.is_none()).map(|a| a.id).collect();
+    let ids = crate::core::updatable_ids(&c.apps());
     if ids.is_empty() {
         c.toast("info", "Everything is current", None);
     }
@@ -534,4 +534,171 @@ pub async fn leftover_backups() -> Res<Vec<crate::uninstall::run::BackupInfo>> {
     })
     .await
     .map_err(err)
+}
+
+/// Every Windows startup program configured for this user and all users.
+#[tauri::command]
+pub async fn get_startup_items() -> Vec<crate::startup::StartupItem> {
+    tauri::async_runtime::spawn_blocking(crate::startup::list).await.unwrap_or_default()
+}
+
+/// Enable or disable a Windows startup entry via StartupApproved (non-destructive, reversible).
+#[tauri::command]
+pub async fn set_startup_enabled(core: C<'_>, id: String, enabled: bool) -> Res<()> {
+    let c = core.inner().clone();
+    let step = crate::startup::toggle_step(&id, enabled).map_err(err)?;
+    if step.elevated() {
+        let silent = c.settings.read().silent_elevation;
+        let r = c.elevator.run(step, silent).await.map_err(|e| format!("{e:#}"))?;
+        if !r.ok {
+            return Err(format!("{} {}", r.message, r.output).trim().to_string());
+        }
+    } else {
+        let r = tauri::async_runtime::spawn_blocking(move || crate::elevate::execute(&step)).await.map_err(err)?;
+        if !r.ok {
+            return Err(r.message);
+        }
+    }
+    Ok(())
+}
+
+/// Open Explorer highlighting an arbitrary file or folder path (used by Startup manager).
+#[tauri::command]
+pub fn open_path_in_folder(path: String) -> Res<()> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.exists() {
+        return Err("That file or folder is gone".into());
+    }
+    winutil::show_in_folder(&p).map_err(err)
+}
+
+/// Detailed storage usage breakdown for Settings > Cleanup.
+#[tauri::command]
+pub async fn get_storage_breakdown(core: C<'_>) -> Res<crate::setup::StorageBreakdown> {
+    let apps = core.apps();
+    let disks = core.status().disks;
+    Ok(tauri::async_runtime::spawn_blocking(move || crate::setup::storage_breakdown(&apps, &disks))
+        .await
+        .unwrap_or(crate::setup::StorageBreakdown {
+            download_cache: 0,
+            http_cache: 0,
+            icon_cache: 0,
+            snapshots_bytes: 0,
+            snapshots_count: 0,
+            backups_bytes: 0,
+            backups_count: 0,
+            logs_bytes: 0,
+            drives: vec![],
+            largest_apps: vec![],
+        }))
+}
+
+/// Clear cached HTTP responses and feeds (rebuilt automatically on next check).
+#[tauri::command]
+pub async fn clear_http_cache() -> Res<u64> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = paths::http_cache();
+        let before = winutil::dir_size(&dir);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        }
+        before.saturating_sub(winutil::dir_size(&dir))
+    })
+    .await
+    .map_err(err)
+}
+
+/// Clear saved pre-update settings snapshots.
+#[tauri::command]
+pub async fn clear_settings_snapshots() -> Res<u64> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = crate::snapshots::root();
+        let before = winutil::dir_size(&dir);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        }
+        before.saturating_sub(winutil::dir_size(&dir))
+    })
+    .await
+    .map_err(err)
+}
+
+/// Export installed apps and update rules to a portable JSON setup file.
+#[tauri::command]
+pub async fn export_setup(app: AppHandle, core: C<'_>) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let apps = core.apps();
+    let settings = core.settings.read().clone();
+    let name = format!("The Updater 3D setup {}.json", chrono::Local::now().format("%Y-%m-%d"));
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().set_file_name(&name).add_filter("Setup JSON", &["json"]).blocking_save_file())
+        .await
+        .map_err(err)?;
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    let data = crate::setup::export(&apps, &settings);
+    let json = serde_json::to_vec_pretty(&data).map_err(err)?;
+    std::fs::write(&path, json).map_err(err)?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Pick an exported setup JSON file and preview what is missing on this PC.
+#[tauri::command]
+pub async fn import_setup(app: AppHandle, core: C<'_>) -> Res<Option<crate::setup::SetupImportPreview>> {
+    use tauri_plugin_dialog::DialogExt;
+    let apps = core.apps();
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().add_filter("Setup JSON", &["json"]).blocking_pick_file())
+        .await
+        .map_err(err)?;
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    let raw = std::fs::read(&path).map_err(err)?;
+    let file: crate::setup::SetupFile = serde_json::from_slice(&raw).map_err(|e| format!("Could not read that setup file: {e}"))?;
+    Ok(Some(crate::setup::preview_import(&file, &apps)))
+}
+
+/// Queue chosen missing apps from an imported setup and optionally merge update rules.
+#[tauri::command]
+pub async fn apply_setup_import(core: C<'_>, app_ids: Vec<String>, rules: Option<crate::setup::SetupRules>) -> Res<usize> {
+    let c = core.inner().clone();
+    if let Some(r) = rules {
+        let mut s = c.settings.read().clone();
+        for (k, v) in r.exceptions {
+            s.exceptions.entry(k).or_insert(v);
+        }
+        s.ignored.extend(r.ignored);
+        for (k, v) in r.pinned {
+            s.pinned.entry(k).or_insert(v);
+        }
+        for (k, v) in r.pre_releases {
+            s.pre_releases.entry(k).or_insert(v);
+        }
+        for (k, v) in r.driver_studio {
+            s.driver_studio.entry(k).or_insert(v);
+        }
+        for dir in r.portable_dirs {
+            if !s.portable_dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir)) {
+                s.portable_dirs.push(dir);
+            }
+        }
+        let patch = serde_json::json!({
+            "exceptions": s.exceptions,
+            "ignored": s.ignored,
+            "pinned": s.pinned,
+            "preReleases": s.pre_releases,
+            "driverStudio": s.driver_studio,
+            "portableDirs": s.portable_dirs,
+        });
+        c.apply_settings(patch).await;
+    }
+    let mut queued = 0usize;
+    for id in app_ids {
+        if c.enqueue(JobRequest::Install { id, version: None }).is_ok() {
+            queued += 1;
+        }
+    }
+    Ok(queued)
 }

@@ -6,15 +6,6 @@ use super::{strictly_under, under, Hive, Target};
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
 
-fn system32(exe: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32").join(exe)
-}
-
-fn run(exe: &str, args: &[&str]) -> Result<u32> {
-    let out = crate::winutil::cmd(system32(exe)).args(args).output()?;
-    Ok(out.status.code().map(|c| c as u32).unwrap_or(1))
-}
-
 /// A settings file `prefs` found (not a shortcut): only inside the user's AppData.
 fn settings_file_ok(p: &Path, g: &Guard) -> bool {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
@@ -120,21 +111,13 @@ pub fn apply(t: &Target) -> Result<()> {
             if !valid_name(name) || name.contains('\\') {
                 bail!("Not a service name: {name}");
             }
-            let _ = run("sc.exe", &["stop", name]);
-            match run("sc.exe", &["delete", name])? {
-                // 1060: no such service; 1072: already marked for deletion.
-                0 | 1060 | 1072 => Ok(()),
-                c => Err(anyhow!("Could not remove the service {name} (sc.exe exit code {c})")),
-            }
+            crate::winutil::service_delete(name)
         }
         Target::Task { path } => {
             if !valid_name(path) || !path.starts_with('\\') || path.trim_matches('\\').is_empty() || path.to_ascii_lowercase().starts_with("\\microsoft\\") {
                 bail!("{path} was kept: not a task of an app");
             }
-            match run("schtasks.exe", &["/delete", "/tn", path, "/f"])? {
-                0 => Ok(()),
-                c => Err(anyhow!("Could not remove the task {path} (schtasks exit code {c})")),
-            }
+            crate::winutil::delete_task(path)
         }
     }
 }

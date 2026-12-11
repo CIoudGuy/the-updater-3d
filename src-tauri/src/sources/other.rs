@@ -620,23 +620,24 @@ pub fn portable_matches(found: &[winutil::UninstallEntry], idx: &Index, classic:
 
 /// The portable copies on this PC that may be catalog apps.
 #[cfg(not(test))]
-fn portable_entries(entries: &[winutil::UninstallEntry], handled: &[Installed]) -> Vec<winutil::UninstallEntry> {
+fn portable_entries(entries: &[winutil::UninstallEntry], handled: &[Installed], extra_dirs: &[PathBuf]) -> Vec<winutil::UninstallEntry> {
     let shortcuts = super::locate::shortcuts_in(&super::portable::shortcut_dirs());
-    super::portable::candidates(&shortcuts, entries, handled, &super::portable::read_program)
+    let extra_exes = super::portable::executables_in(extra_dirs);
+    super::portable::candidates_with_exes(&shortcuts, &extra_exes, entries, handled, &super::portable::read_program)
 }
 
 /// Tests never read this PC's shortcuts.
 #[cfg(test)]
-fn portable_entries(_: &[winutil::UninstallEntry], _: &[Installed]) -> Vec<winutil::UninstallEntry> {
+fn portable_entries(_: &[winutil::UninstallEntry], _: &[Installed], _: &[PathBuf]) -> Vec<winutil::UninstallEntry> {
     vec![]
 }
 
 /// Every match: the uninstall list's, this user's app packages, then portable copies.
-fn all_matches(entries: &[winutil::UninstallEntry], idx: &Index, path: &Path, handled: &[Installed]) -> Vec<Match> {
+fn all_matches(entries: &[winutil::UninstallEntry], idx: &Index, path: &Path, handled: &[Installed], extra_dirs: &[PathBuf]) -> Vec<Match> {
     let mut ms = match_on_disk(entries, idx, path, handled).matches;
     let more = package_matches(&msix::app_packages(), idx, &ms, handled);
     ms.extend(more);
-    let more = portable_matches(&portable_entries(entries, handled), idx, &ms, handled);
+    let more = portable_matches(&portable_entries(entries, handled, extra_dirs), idx, &ms, handled);
     ms.extend(more);
     ms
 }
@@ -1531,11 +1532,17 @@ async fn load_or_reuse(before: &HashMap<String, &PkgFeed>, p: Pkg) -> Loaded {
 /// every matched package. `installed` are the apps the other sources found; `prev` is the feed of
 /// the check before, whose packages are kept as they are when the index did not change them.
 pub async fn fetch(installed: &[Installed], prev: Option<&Feed>) -> Result<Feed> {
+    fetch_with_portable_dirs(installed, prev, &[]).await
+}
+
+/// Like [`fetch`], also matching portable apps discovered inside user-configured folders.
+pub async fn fetch_with_portable_dirs(installed: &[Installed], prev: Option<&Feed>, extra_dirs: &[PathBuf]) -> Result<Feed> {
     let path = winget::refresh_index(Duration::from_secs(30 * 60)).await?;
     let handled: Vec<Installed> = installed.iter().filter(|i| i.source != Source::Other).cloned().collect();
+    let extra = extra_dirs.to_vec();
     let (pkgs, popular): (Vec<Pkg>, Vec<(Pkg, &'static str)>) = tokio::task::spawn_blocking(move || -> Result<(Vec<Pkg>, Vec<(Pkg, &'static str)>)> {
         let idx = Index::open(&path)?;
-        let ms = all_matches(&winutil::uninstall_entries(), &idx, &path, &handled);
+        let ms = all_matches(&winutil::uninstall_entries(), &idx, &path, &handled, &extra);
         let popular = popular_candidates(&idx);
         Ok((ms.into_iter().map(|m| m.pkg).collect(), popular))
     })
@@ -1605,7 +1612,7 @@ pub async fn fetch(installed: &[Installed], prev: Option<&Feed>) -> Result<Feed>
         bail!("Could not read the winget catalog");
     }
     // Old version lists and manifests: looked for once a day, not on every check.
-    static PRUNED: Mutex<Option<std::time::Instant>> = parking_lot::const_mutex(None);
+    static PRUNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let due = PRUNED.lock().is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 3600));
     if due {
         *PRUNED.lock() = Some(std::time::Instant::now());
@@ -1888,6 +1895,11 @@ fn make_portable(m: &Match, feed: Option<&Feed>) -> Installed {
 
 /// Installed apps matched to the catalog (no network: the index on disk, if there is one yet).
 pub fn scan(entries: &[winutil::UninstallEntry], handled: &[Installed], feed: Option<&Feed>) -> Vec<Installed> {
+    scan_with_portable_dirs(entries, handled, feed, &[])
+}
+
+/// Like `scan`, also searching user-configured portable app folders.
+pub fn scan_with_portable_dirs(entries: &[winutil::UninstallEntry], handled: &[Installed], feed: Option<&Feed>, extra_dirs: &[PathBuf]) -> Vec<Installed> {
     let path = winget::index_path();
     if !path.is_file() {
         return vec![];
@@ -1899,7 +1911,7 @@ pub fn scan(entries: &[winutil::UninstallEntry], handled: &[Installed], feed: Op
             return vec![];
         }
     };
-    installed_copies(&all_matches(entries, &idx, &path, handled), feed)
+    installed_copies(&all_matches(entries, &idx, &path, handled, extra_dirs), feed)
 }
 
 /// The installed apps for these matches, with a distinct id for each copy.
@@ -2071,7 +2083,7 @@ pub struct PkgCopy {
 pub fn package_copies(pkg: &str, entries: &[winutil::UninstallEntry], handled: &[Installed], since: std::time::SystemTime) -> Vec<PkgCopy> {
     let path = winget::index_path();
     let Ok(idx) = Index::open(&path) else { return vec![] };
-    let ms: Vec<Match> = all_matches(entries, &idx, &path, handled).into_iter().filter(|m| m.pkg.id.eq_ignore_ascii_case(pkg)).collect();
+    let ms: Vec<Match> = all_matches(entries, &idx, &path, handled, &[]).into_iter().filter(|m| m.pkg.id.eq_ignore_ascii_case(pkg)).collect();
     copies_of(&ms, since)
 }
 

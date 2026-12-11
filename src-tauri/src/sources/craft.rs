@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const FEED_URL: &str = "https://api.storyteller.ai/v1/craft_apps/release_info";
+const FEED_URL: &str = "https://getartcraft.com/launcher-catalog.toml";
 
 pub struct AppDef {
     pub key: &'static str,
@@ -35,6 +35,7 @@ pub const APPS: &[AppDef] = &[
     AppDef { key: "lightcraft", repo: "storytold/lightcraft", name: "LightCraft", tagline: "Non-destructive photo editor", code: "Lc", fg: "#8FC1E8", bg: "#0F2230", tag_prefix: "v" },
     AppDef { key: "pdfcraft", repo: "storytold/pdfcraft", name: "PdfCraft", tagline: "PDF workbench", code: "Pd", fg: "#D9706A", bg: "#2E1311", tag_prefix: "v" },
     AppDef { key: "effectcraft", repo: "storytold/effectcraft", name: "EffectCraft", tagline: "Motion graphics and VFX", code: "Ef", fg: "#C08BFF", bg: "#22093D", tag_prefix: "v" },
+    AppDef { key: "anicraft", repo: "storytold/anicraft", name: "AniCraft", tagline: "2D vector animation", code: "An", fg: "#E8D84A", bg: "#2B2608", tag_prefix: "v" },
     AppDef { key: "designcraft", repo: "storytold/designcraft", name: "DesignCraft", tagline: "Page layout and publishing", code: "Dc", fg: "#D98BA6", bg: "#2E1320", tag_prefix: "v" },
     AppDef { key: "figcraft", repo: "storytold/figcraft", name: "FigCraft", tagline: "Interface design", code: "Fg", fg: "#7FB77E", bg: "#142614", tag_prefix: "v" },
     AppDef { key: "wordcraft", repo: "storytold/wordcraft", name: "WordCraft", tagline: "Word processing", code: "Wd", fg: "#7FA6E0", bg: "#0F1C30", tag_prefix: "v" },
@@ -43,9 +44,11 @@ pub const APPS: &[AppDef] = &[
     AppDef { key: "cadcraft", repo: "storytold/cadcraft", name: "CADCraft", tagline: "Computer-aided design and drafting", code: "Cd", fg: "#B5C46A", bg: "#22260E", tag_prefix: "v" },
     AppDef { key: "gridcraft", repo: "storytold/gridcraft", name: "GridCraft", tagline: "Spreadsheets and data analysis", code: "Gr", fg: "#6AC48A", bg: "#0E2617", tag_prefix: "v" },
     AppDef { key: "texturecraft", repo: "storytold/texturecraft", name: "TextureCraft", tagline: "3D texture painting", code: "Tx", fg: "#E58A4E", bg: "#2B1608", tag_prefix: "v" },
+    AppDef { key: "materialcraft", repo: "storytold/materialcraft", name: "MaterialCraft", tagline: "Procedural material design", code: "Mt", fg: "#63C5D3", bg: "#0C2328", tag_prefix: "v" },
     AppDef { key: "craft-anything", repo: "storytold/craft-anything", name: "Craft Anything", tagline: "See how any software works, then craft your own", code: "Ca", fg: "#74AAFF", bg: "#0F1B33", tag_prefix: "v" },
-    // A community app the ArtCraft Launcher lists, released from its own repo.
+    // Community apps the ArtCraft Launcher lists, released from their own repos.
     AppDef { key: "solidcraft", repo: "tangency-labs/solidcraft", name: "SolidCraft", tagline: "Parametric 3D CAD", code: "So", fg: "#8CC4FF", bg: "#0E1E33", tag_prefix: "v" },
+    AppDef { key: "mailcraft", repo: "UCSLabs/mailcraft", name: "MailCraft", tagline: "Mail, calendar and contacts", code: "Ml", fg: "#8FBFFF", bg: "#0F1D33", tag_prefix: "v" },
     AppDef { key: "artcraft", repo: "storytold/artcraft", name: "ArtCraft", tagline: "AI image and video studio", code: "Ar", fg: "#EDEDED", bg: "#3A2A1A", tag_prefix: "artcraft-v" },
 ];
 
@@ -98,37 +101,111 @@ pub struct Feed {
 
 // ---------------------------------------------------------------- feeds
 
+#[derive(serde::Deserialize)]
+struct CatalogToml {
+    launcher: Option<CatalogItem>,
+    #[serde(default)]
+    apps: Vec<CatalogItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogItem {
+    id: String,
+    releases: Option<CatalogReleases>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogReleases {
+    stable: Option<CatalogRelease>,
+    prerelease: Option<CatalogRelease>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogRelease {
+    #[serde(default)]
+    version: String,
+    published_at: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    notes_markdown: String,
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<CatalogAsset>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    download_url: String,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+}
+
+fn catalog_release(r: CatalogRelease, pre_default: bool) -> Option<Release> {
+    if r.version.trim().is_empty() {
+        return None;
+    }
+    let rel = Release {
+        version: r.version,
+        date: r.published_at,
+        prerelease: r.prerelease || pre_default,
+        notes: r.notes_markdown,
+        url: r.html_url,
+        assets: r
+            .assets
+            .into_iter()
+            .map(|x| Asset {
+                name: x.name,
+                url: x.download_url,
+                size: x.size_bytes,
+                sha256: x.sha256.map(|s| s.to_ascii_lowercase()),
+            })
+            .collect(),
+    };
+    rel.installer().is_some().then_some(rel)
+}
+
+/// Parse ArtCraft's `launcher-catalog.toml` into `feed.stable` and `feed.pre`.
+pub fn parse_catalog_toml(text: &str, feed: &mut Feed) -> Result<()> {
+    let cat: CatalogToml = toml::from_str(text).context("parse ArtCraft launcher-catalog.toml")?;
+    for item in cat.launcher.into_iter().chain(cat.apps) {
+        let Some(rels) = item.releases else { continue };
+        if let Some(stable) = rels.stable.and_then(|r| catalog_release(r, false)) {
+            feed.stable.insert(item.id.clone(), stable);
+        }
+        if let Some(pre) = rels.prerelease.and_then(|r| catalog_release(r, true)) {
+            feed.pre.insert(item.id, pre);
+        }
+    }
+    Ok(())
+}
+
 pub async fn fetch(prereleases: bool) -> Result<Feed> {
+    use futures_util::StreamExt;
     let mut feed = Feed::default();
     match http::get_cached(FEED_URL, &[], Duration::from_secs(10 * 60)).await {
         Ok(f) => {
-            if let Ok(v) = serde_json::from_slice::<Value>(&f.body) {
-                if let Some(apps) = v["release_info"]["apps"].as_object() {
-                    for (key, app) in apps {
-                        let lr = &app["latest_release"];
-                        if lr.is_null() {
-                            continue;
-                        }
-                        let rel = parse_feed_release(lr);
-                        if rel.prerelease {
-                            // Its newest final release comes from GitHub, below.
-                            feed.pre.insert(key.clone(), rel);
-                            continue;
-                        }
-                        feed.stable.insert(key.clone(), rel);
-                    }
-                }
+            let text = String::from_utf8_lossy(&f.body);
+            if let Err(e) = parse_catalog_toml(&text, &mut feed) {
+                log::warn!("craft catalog parse: {e:#}");
             }
         }
         Err(e) => log::warn!("craft feed: {e}"),
     }
-    // Apps the feed does not list (FigCraft, TextureCraft, Craft Anything, SolidCraft and ArtCraft
-    // today), and the final release of an app the feed lists a pre-release of, come from GitHub.
-    for a in APPS {
-        if feed.stable.contains_key(a.key) {
-            continue;
-        }
-        match releases(a, true).await {
+    // Apps not in launcher-catalog.toml (ArtCraft studio, or any fallback when the feed fails)
+    // come from GitHub in parallel.
+    let missing: Vec<usize> = APPS.iter().enumerate().filter(|(_, a)| !feed.stable.contains_key(a.key)).map(|(i, _)| i).collect();
+    let fetched: Vec<(usize, Result<Vec<Release>>)> = futures_util::stream::iter(missing)
+        .map(|i| async move { (i, releases(&APPS[i], true).await) })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    for (i, res) in fetched {
+        let a = &APPS[i];
+        match res {
             Ok(list) => {
                 let (stable, pre) = split_newest(list);
                 if let Some(r) = stable {
@@ -154,30 +231,6 @@ pub async fn fetch(prereleases: bool) -> Result<Feed> {
         bail!("Could not reach the ArtCraft release feed or GitHub");
     }
     Ok(feed)
-}
-
-fn parse_feed_release(lr: &Value) -> Release {
-    let assets = lr["assets"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|x| Asset {
-                    name: x["name"].as_str().unwrap_or("").to_string(),
-                    url: x["download_url"].as_str().unwrap_or("").to_string(),
-                    size: x["size_bytes"].as_u64(),
-                    sha256: x["sha256"].as_str().map(|s| s.to_ascii_lowercase()),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Release {
-        version: lr["version"].as_str().unwrap_or("").to_string(),
-        date: lr["published_at"].as_str().map(String::from),
-        prerelease: lr["prerelease"].as_bool().unwrap_or(false),
-        notes: lr["notes_markdown"].as_str().unwrap_or("").to_string(),
-        url: lr["html_url"].as_str().map(String::from),
-        assets,
-    }
 }
 
 /// Releases from GitHub, newest first, only ones with a Windows installer.
@@ -297,8 +350,17 @@ pub fn scan(uninstall: &[winutil::UninstallEntry]) -> Vec<Installed> {
     let mut out = Vec::new();
     for a in APPS {
         let entry = uninstall.iter().find(|e| {
-            e.display_name.eq_ignore_ascii_case(a.name)
-                && (e.publisher.contains("Learning Machines") || e.publisher.to_ascii_lowercase().contains("storyteller") || e.url_update_info.contains("storytold") || e.url_update_info.contains("artcraft") || e.publisher.is_empty() || a.key == "artcraft" || (a.key == "solidcraft" && e.publisher.contains("SolidCraft")))
+            let name_match = e.display_name.eq_ignore_ascii_case(a.name)
+                || (a.key == "pdfcraft" && e.display_name.eq_ignore_ascii_case("PrintCraft"));
+            name_match
+                && (e.publisher.contains("Learning Machines")
+                    || e.publisher.to_ascii_lowercase().contains("storyteller")
+                    || e.url_update_info.contains("storytold")
+                    || e.url_update_info.contains("artcraft")
+                    || e.publisher.is_empty()
+                    || a.key == "artcraft"
+                    || (a.key == "solidcraft" && (e.publisher.contains("SolidCraft") || e.publisher.contains("Tangency")))
+                    || (a.key == "mailcraft" && (e.publisher.contains("MailCraft") || e.publisher.contains("UCSLabs"))))
         });
         let Some(e) = entry else { continue };
         let exe_name = if a.key == "artcraft" { "ArtCraft.exe".to_string() } else { format!("{}.exe", a.key) };
@@ -720,11 +782,63 @@ mod tests {
     #[test]
     fn the_newer_apps_are_offered_from_their_own_repos() {
         let mut feed = Feed::default();
-        for (key, repo) in [("texturecraft", "storytold/texturecraft"), ("craft-anything", "storytold/craft-anything"), ("solidcraft", "tangency-labs/solidcraft")] {
+        for (key, repo) in [
+            ("texturecraft", "storytold/texturecraft"),
+            ("materialcraft", "storytold/materialcraft"),
+            ("anicraft", "storytold/anicraft"),
+            ("craft-anything", "storytold/craft-anything"),
+            ("solidcraft", "tangency-labs/solidcraft"),
+            ("mailcraft", "UCSLabs/mailcraft"),
+        ] {
             assert_eq!(def(key).map(|a| a.repo), Some(repo));
             feed.latest.insert(key.to_string(), rel("0.2.0", false));
         }
         let ids: Vec<String> = catalog_entries(&feed, &[]).into_iter().map(|e| e.id).collect();
-        assert_eq!(ids, vec!["craft:texturecraft", "craft:craft-anything", "craft:solidcraft"]);
+        assert_eq!(ids, vec!["craft:anicraft", "craft:texturecraft", "craft:materialcraft", "craft:craft-anything", "craft:solidcraft", "craft:mailcraft"]);
+    }
+
+    #[test]
+    fn launcher_catalog_toml_parses_launcher_and_apps_with_sha256() {
+        let toml = r#"
+[launcher]
+id = "artcraft-launcher"
+[launcher.releases.stable]
+version = "0.20.9"
+html_url = "https://github.com/storytold/craft-launcher/releases/tag/v0.20.9"
+prerelease = false
+[[launcher.releases.stable.assets]]
+name = "artcraft-launcher-0.20.9-windows-x64.msi"
+download_url = "https://example.invalid/launcher.msi"
+sha256 = "AABBCC"
+
+[[apps]]
+id = "photocraft"
+[apps.releases.stable]
+version = "0.24.6"
+[[apps.releases.stable.assets]]
+name = "photocraft-0.24.6-windows-x64.msi"
+download_url = "https://example.invalid/photocraft.msi"
+sha256 = "DDEEFF"
+[apps.releases.prerelease]
+version = "0.25.0-rc.1"
+prerelease = true
+[[apps.releases.prerelease.assets]]
+name = "photocraft-0.25.0-rc.1-windows-x64.msi"
+download_url = "https://example.invalid/photocraft-rc.msi"
+sha256 = "112233"
+"#;
+        let mut feed = Feed::default();
+        parse_catalog_toml(toml, &mut feed).unwrap();
+        let l = feed.stable.get("artcraft-launcher").unwrap();
+        assert_eq!(l.version, "0.20.9");
+        assert_eq!(l.installer().unwrap().sha256.as_deref(), Some("aabbcc"));
+        assert_eq!(feed.stable.get("photocraft").unwrap().version, "0.24.6");
+        assert_eq!(feed.pre.get("photocraft").unwrap().version, "0.25.0-rc.1");
+        // Former name PrintCraft still matches PdfCraft.
+        let found = scan(&[entry("PrintCraft", "Learning Machines LLC", "")]);
+        assert_eq!(found.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["craft:pdfcraft"]);
+        // Community app MailCraft matches its publisher.
+        let mail = scan(&[entry("MailCraft", "MailCraft contributors", "")]);
+        assert_eq!(mail.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["craft:mailcraft"]);
     }
 }

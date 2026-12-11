@@ -291,7 +291,7 @@ pub fn this_users_packages() -> Vec<AppPackage> {
 
 /// The packages last read, with the package names stamp and the time they were read at.
 type Held = Option<(u64, std::time::Instant, Vec<AppPackage>)>;
-static HELD: parking_lot::Mutex<Held> = parking_lot::const_mutex(None);
+static HELD: parking_lot::Mutex<Held> = parking_lot::Mutex::new(None);
 /// Read again after this long even with the same names (a package's status can change).
 const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 

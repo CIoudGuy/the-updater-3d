@@ -8,6 +8,7 @@
   import LeftoverDialog from "./LeftoverDialog.svelte";
   import { store } from "../lib/store.svelte";
   import { ui } from "../lib/ui.svelte";
+  import { router } from "../lib/router.svelte";
   import { call, send } from "../lib/api";
   import type { PrefsItem } from "../lib/types";
   import { bytes, bytesParts, unitFor } from "../lib/format";
@@ -85,6 +86,40 @@
   const [needN, needU] = $derived(d?.type === "lowdisk" ? bytesParts(d.needed, unitFor(d.needed)) : ["", ""]);
   const lowShort = $derived(d?.type === "lowdisk" ? Math.max(0, d.needed - d.free) : 0);
   const canClear = $derived(d?.type === "lowdisk" && d.cacheSize >= lowShort && d.cacheSize > 0);
+
+  let importPicked = $state<string[]>([]);
+  let importRules = $state(true);
+  let importing = $state(false);
+  $effect(() => {
+    if (d?.type === "import-setup") {
+      importPicked = d.preview.missingInstallable.map((a) => a.id);
+      importRules = d.preview.ruleCount > 0;
+      importing = false;
+    }
+  });
+  function toggleImportId(id: string) {
+    importPicked = importPicked.includes(id) ? importPicked.filter((x) => x !== id) : [...importPicked, id];
+  }
+  async function runImportSetup() {
+    if (d?.type !== "import-setup" || importing) return;
+    importing = true;
+    try {
+      const queued = await call("apply_setup_import", {
+        appIds: [...importPicked],
+        rules: importRules ? d.preview.rules : null,
+      });
+      ui.closeDialog();
+      if (queued > 0) {
+        store.toast("ok", `Queued ${queued} ${queued === 1 ? "app" : "apps"} to install.`);
+        router.go("queue");
+      } else if (importRules) {
+        store.toast("ok", "Imported update rules.");
+      }
+    } catch (e) {
+      store.toast("err", String(e));
+      importing = false;
+    }
+  }
 </script>
 
 {#if kind === "uninstall" && unApp}
@@ -210,6 +245,34 @@
       {/if}
     </div>
     <div class="cancel"><Btn variant="ghost" size="md" onclick={() => ui.closeDialog()}>Cancel</Btn></div>
+  </Dialog>
+{:else if d?.type === "import-setup"}
+  <Dialog width={540} labelledby="imp-title" onclose={() => ui.closeDialog()}>
+    <h2 id="imp-title" class="tight">Import setup</h2>
+    <p class="lead tightp">
+      {d.preview.alreadyInstalled} already installed, {d.preview.missingInstallable.length} ready to install{d.preview.missingManual.length ? `, ${d.preview.missingManual.length} non-catalog` : ""}.
+    </p>
+    {#if d.preview.missingInstallable.length > 0}
+      <ul class="plist many">
+        {#each d.preview.missingInstallable as a (a.id)}
+          <li>
+            <Check checked={importPicked.includes(a.id)} onchange={() => toggleImportId(a.id)}>{a.name}</Check>
+            <span class="ps">{a.version}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if d.preview.ruleCount > 0}
+      <div class="opt prefs">
+        <Check checked={importRules} onchange={(v) => (importRules = v)}>Import {d.preview.ruleCount} saved update {d.preview.ruleCount === 1 ? "rule" : "rules"}</Check>
+      </div>
+    {/if}
+    <div class="actions first">
+      <Btn variant="raised" onclick={() => ui.closeDialog()} hint="Esc">Cancel</Btn>
+      <Btn variant="primary" disabled={importing || (!importPicked.length && !importRules)} onclick={runImportSetup}>
+        {importPicked.length ? `Install ${importPicked.length}` : "Import rules"}
+      </Btn>
+    </div>
   </Dialog>
 {/if}
 

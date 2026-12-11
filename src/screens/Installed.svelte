@@ -14,6 +14,7 @@
   import { enter, reduced, rise } from "../lib/motion";
   import type { AppEntry, AppStatus } from "../lib/types";
   import { groupOrAll, installedNone, isWindows } from "../lib/view";
+  import { updateApps } from "../lib/actions";
 
   let searchInput = $state<HTMLInputElement>();
   onMount(() => {
@@ -81,15 +82,33 @@
     { value: "recent" as InstalledFilter, label: ui.compact ? "Recent" : "Recently updated" },
   ]);
   const groupOpts = $derived([{ value: "all" as InstalledGroup, label: "All sources" }, ...presentGroups.map((g) => ({ value: g as InstalledGroup, label: g }))]);
-  /** Apps a batch uninstall can take */
+  /** Apps a batch action can target */
   const removable = (a: AppEntry) => a.canUninstall && !a.readOnly && !store.jobByApp.get(a.id);
-  const picked = $derived(ui.selected.filter((id) => store.apps.some((a) => a.id === id && removable(a))));
+  const selectable = (a: AppEntry) => !a.isSelf && !store.jobByApp.get(a.id);
+  const pickedApps = $derived(ui.selected.map((id) => store.apps.find((a) => a.id === id)).filter((a): a is AppEntry => !!a && selectable(a)));
+  const picked = $derived(pickedApps.map((a) => a.id));
+  const pickedUpdatable = $derived(pickedApps.filter((a) => a.status === "update" && !a.manualUrl));
+  const pickedRemovable = $derived(pickedApps.filter((a) => removable(a)));
   function pick(a: AppEntry) {
-    if (removable(a)) ui.toggleSelected(a.id);
+    if (selectable(a)) ui.toggleSelected(a.id);
+  }
+  function updatePicked() {
+    if (!pickedUpdatable.length) return;
+    updateApps(pickedUpdatable.map((a) => a.id));
+    ui.endSelecting();
+  }
+  function ignorePicked() {
+    if (!picked.length) return;
+    const ignored = [...new Set([...(store.settings.ignored ?? []), ...picked])];
+    const exceptions = { ...store.settings.exceptions };
+    for (const id of picked) delete exceptions[id];
+    store.patchSettings({ ignored, exceptions });
+    store.toast("info", `Updates turned off for ${picked.length} ${picked.length === 1 ? "app" : "apps"}.`);
+    ui.endSelecting();
   }
   function uninstallPicked() {
-    if (!picked.length) return;
-    ui.openDialog(picked.length === 1 ? { type: "uninstall", appId: picked[0] } : { type: "uninstall-many", appIds: [...picked] });
+    if (!pickedRemovable.length) return;
+    ui.openDialog(pickedRemovable.length === 1 ? { type: "uninstall", appId: pickedRemovable[0].id } : { type: "uninstall-many", appIds: pickedRemovable.map((a) => a.id) });
   }
   const viewOpts = [
     { value: "grid" as const, icon: I.installed, title: "Grid view  G" },
@@ -107,7 +126,7 @@
   <div class="head">
     <h1 class="h1">Installed <span class="count"><Num value={inScope.length} /></span></h1>
     <div class="tools">
-      <Btn variant={ui.selecting ? "raised" : "ghost"} size="md" title={ui.selecting ? "Stop selecting" : "Select apps to uninstall several at once"} onclick={() => (ui.selecting ? ui.endSelecting() : (ui.selecting = true))}>{ui.selecting ? "Done" : "Select"}</Btn>
+      <Btn variant={ui.selecting ? "raised" : "ghost"} size="md" title={ui.selecting ? "Stop selecting" : "Select apps for batch updates, rules, or uninstall"} onclick={() => (ui.selecting ? ui.endSelecting() : (ui.selecting = true))}>{ui.selecting ? "Done" : "Select"}</Btn>
       <label class="search">
         <Icon d={I.search} />
         <input bind:this={searchInput} bind:value={ui.query} aria-label="Search apps" placeholder="Search apps" spellcheck="false" autocomplete="off" />
@@ -173,17 +192,19 @@
 
   {#if ui.selecting}
     <div class="selbar" role="toolbar" aria-label="Selected apps" in:rise>
-      <span class="n">{picked.length ? `${picked.length} selected` : "Pick the apps to uninstall"}</span>
-      <Btn variant="ghost" size="md" onclick={() => (ui.selected = sorted.filter(removable).map((a) => a.id))}>Select all shown</Btn>
+      <span class="n">{picked.length ? `${picked.length} selected` : "Pick apps"}</span>
+      <Btn variant="ghost" size="md" onclick={() => (ui.selected = sorted.filter(selectable).map((a) => a.id))}>Select all shown</Btn>
       {#if picked.length}<Btn variant="ghost" size="md" onclick={() => (ui.selected = [])}>Clear</Btn>{/if}
-      <Btn variant="danger" size="md" disabled={!picked.length} onclick={uninstallPicked}>Uninstall{picked.length > 1 ? ` ${picked.length}` : ""}</Btn>
+      {#if pickedUpdatable.length}<Btn variant="primary" size="md" onclick={updatePicked}>Update {pickedUpdatable.length}</Btn>{/if}
+      {#if picked.length}<Btn variant="raised" size="md" onclick={ignorePicked}>Don't update</Btn>{/if}
+      {#if pickedRemovable.length}<Btn variant="danger" size="md" onclick={uninstallPicked}>Uninstall{pickedRemovable.length > 1 ? ` ${pickedRemovable.length}` : ""}</Btn>{/if}
     </div>
   {/if}
 </section>
 
 {#snippet pickBox(a: AppEntry)}
   {@const on = picked.includes(a.id)}
-  <button class="pick" class:on class:off={!removable(a)} role="checkbox" aria-checked={on} aria-label="Select {a.name}" disabled={!removable(a)} title={removable(a) ? (on ? "Selected" : "Select") : "Can not be uninstalled here"} onclick={() => pick(a)}>
+  <button class="pick" class:on class:off={!selectable(a)} role="checkbox" aria-checked={on} aria-label="Select {a.name}" disabled={!selectable(a)} title={selectable(a) ? (on ? "Selected" : "Select") : "Busy right now"} onclick={() => pick(a)}>
     <span class="box"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#141414" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10" /></svg></span>
   </button>
 {/snippet}

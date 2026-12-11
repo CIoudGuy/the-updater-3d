@@ -1601,6 +1601,43 @@ const handlers: H = {
     emit("status", status);
     emit("toast", { kind: "info", text: "The Updater 3D is restarting to finish the update" });
   },
+  get_startup_items: () => [
+    { id: "hkcu-run:The Updater 3D", name: "The Updater 3D", command: "C:\\Users\\Alex\\AppData\\Local\\The Updater 3D\\the-updater-3d.exe --minimized", exe: "C:\\Users\\Alex\\AppData\\Local\\The Updater 3D\\the-updater-3d.exe", publisher: "The Updater 3D", scope: "This user", location: "Registry", enabled: true, elevated: false, isSelf: true },
+    { id: "hkcu-run:Discord", name: "Discord", command: "C:\\Users\\Alex\\AppData\\Local\\Discord\\Update.exe --processStart Discord.exe", exe: "C:\\Users\\Alex\\AppData\\Local\\Discord\\Update.exe", publisher: "Discord Inc.", scope: "This user", location: "Registry", enabled: true, elevated: false, isSelf: false },
+    { id: "hklm-run:SecurityHealth", name: "SecurityHealth", command: "C:\\Windows\\System32\\SecurityHealthSystray.exe", exe: "C:\\Windows\\System32\\SecurityHealthSystray.exe", publisher: "Microsoft Corporation", scope: "All users", location: "Registry", enabled: true, elevated: true, isSelf: false },
+  ],
+  set_startup_enabled: () => {},
+  open_path_in_folder: () => {},
+  get_storage_breakdown: () => ({
+    downloadCache: status.cacheSize,
+    httpCache: 18 * MB,
+    iconCache: 6 * MB,
+    snapshotsBytes: 42 * MB,
+    snapshotsCount: 3,
+    backupsBytes: 420_000,
+    backupsCount: 1,
+    logsBytes: 1_200_000,
+    drives: status.disks.map((d, i) => ({ path: d.path, free: d.free, total: d.total, appsBytes: i === 0 ? 18 * GB : 9 * GB, appCount: i === 0 ? 14 : 6 })),
+    largestApps: apps.filter((a) => (a.sizeOnDisk ?? 0) > 0).sort((a, b) => (b.sizeOnDisk ?? 0) - (a.sizeOnDisk ?? 0)).slice(0, 8).map((a) => ({ id: a.id, name: a.name, code: a.code, fg: a.fg, bg: a.bg, iconUrl: a.iconUrl, version: a.version, bytes: a.sizeOnDisk ?? 0, installDir: a.installDir, canUninstall: a.canUninstall })),
+  }),
+  clear_http_cache: () => 18 * MB,
+  clear_settings_snapshots: () => 42 * MB,
+  export_setup: () => "C:\\Users\\Alex\\Desktop\\The Updater 3D setup.json",
+  import_setup: () => ({
+    exportedAt: new Date().toISOString(),
+    alreadyInstalled: 12,
+    missingInstallable: [
+      { id: "craft:anicraft", name: "AniCraft", source: "craft", version: "0.3.0", installable: true },
+      { id: "craft:materialcraft", name: "MaterialCraft", source: "craft", version: "0.5.0", installable: true },
+    ],
+    missingManual: [{ id: "prog:custom", name: "Custom Tool", source: "programs", version: "1.0", installable: false }],
+    ruleCount: 3,
+    rules: { exceptions: {}, ignored: [], pinned: {}, preReleases: {}, driverStudio: {}, portableDirs: [] },
+  }),
+  apply_setup_import: ({ appIds }) => {
+    for (const id of appIds) handlers.install_app({ id, version: null });
+    return appIds.length;
+  },
 };
 
 export function handle<K extends keyof Commands>(cmd: K, args: Commands[K]["args"]): Promise<Commands[K]["ret"]> {

@@ -13,11 +13,11 @@
   import { call, send } from "../lib/api";
   import { store } from "../lib/store.svelte";
   import { ui } from "../lib/ui.svelte";
-  import { router, SETTINGS_SECTIONS, type SettingsSection } from "../lib/router.svelte";
+  import { router, appHref, SETTINGS_SECTIONS, type SettingsSection } from "../lib/router.svelte";
   import { bytes, clock, driveOf } from "../lib/format";
   import { setIgnored, updateSelf } from "../lib/actions";
   import { MARKER_BASE, pageIn, pageOut, place, rise } from "../lib/motion";
-  import type { AutoMode } from "../lib/types";
+  import type { AutoMode, StartupItem, StorageBreakdown } from "../lib/types";
 
   let { section = null }: { section: string | null } = $props();
 
@@ -137,6 +137,8 @@
   ];
 
   const ignoredIds = $derived(s.ignored ?? []);
+  const pinnedEntries = $derived(Object.entries(s.pinned ?? {}));
+  const portableDirs = $derived(s.portableDirs ?? []);
   const exceptionIds = $derived([...new Set([...Object.keys(s.exceptions), ...ignoredIds])]);
   /** The rule shown for an app: its exception, or "Don't update" */
   const ruleOf = (id: string) => (ignoredIds.includes(id) ? "ignore" : s.exceptions[id]);
@@ -147,6 +149,73 @@
     else delete next[id];
     store.patchSettings({ exceptions: next, ignored: ignoredIds.filter((x) => x !== id) });
   }
+  function unpin(id: string) {
+    const next = { ...(s.pinned ?? {}) };
+    delete next[id];
+    store.patchSettings({ pinned: next });
+  }
+  async function addPortableDir() {
+    const picked = await call("pick_folder", { current: portableDirs[portableDirs.length - 1] ?? "" });
+    if (!picked) return;
+    if (portableDirs.some((d) => d.toLowerCase() === picked.toLowerCase())) return;
+    store.patchSettings({ portableDirs: [...portableDirs, picked] });
+  }
+  function removePortableDir(dir: string) {
+    store.patchSettings({ portableDirs: portableDirs.filter((d) => d !== dir) });
+  }
+  async function exportSetup() {
+    const saved = await call("export_setup", {});
+    if (saved) store.toast("ok", "Setup exported.");
+  }
+  async function importSetup() {
+    const prev = await call("import_setup", {});
+    if (prev) ui.openDialog({ type: "import-setup", preview: prev });
+  }
+
+  // ----- startup manager -----
+  let startupItems = $state<StartupItem[] | null>(null);
+  let startupBusy = $state<string | null>(null);
+  let startupFilter = $state("");
+  async function loadStartup() {
+    startupItems = await call("get_startup_items", {});
+  }
+  async function toggleStartup(it: StartupItem, enabled: boolean) {
+    startupBusy = it.id;
+    try {
+      await call("set_startup_enabled", { id: it.id, enabled });
+      if (startupItems) startupItems = startupItems.map((x) => (x.id === it.id ? { ...x, enabled } : x));
+    } catch (e) {
+      store.toast("err", String(e));
+    } finally {
+      startupBusy = null;
+    }
+  }
+  const filteredStartup = $derived.by(() => {
+    const q = startupFilter.trim().toLowerCase();
+    const list = startupItems ?? [];
+    if (!q) return list;
+    return list.filter((it) => it.name.toLowerCase().includes(q) || (it.publisher ?? "").toLowerCase().includes(q) || it.command.toLowerCase().includes(q));
+  });
+
+  // ----- storage breakdown -----
+  let storage = $state<StorageBreakdown | null>(null);
+  async function loadStorage() {
+    storage = await call("get_storage_breakdown", {});
+  }
+  async function clearHttpCache() {
+    const n = await call("clear_http_cache", {});
+    store.toast("ok", n > 0 ? `Freed ${bytes(n)}` : "Feed cache was already empty");
+    await loadStorage();
+  }
+  async function clearSnapshots() {
+    const n = await call("clear_settings_snapshots", {});
+    store.toast("ok", n > 0 ? `Freed ${bytes(n)}` : "No saved snapshots");
+    await loadStorage();
+  }
+  $effect(() => {
+    if (active === "startup") loadStartup();
+    if (active === "cleanup") loadStorage();
+  });
   /** Settings > About: only this app's own update, not the apps' */
   let selfChecking = $state(false);
   async function checkSelf() {
@@ -188,6 +257,7 @@
   async function clearCache() {
     const n = await call("clear_cache", {});
     store.toast("ok", n > 0 ? `Freed ${bytes(n)}` : "The cache was already empty");
+    if (active === "cleanup") await loadStorage();
   }
 
   let testing = $state(false);
@@ -275,11 +345,34 @@
           <SRow label="Other apps" desc="Every other app on this PC, from winget.">
             {#snippet control()}<Toggle checked={s.sources.other} label="Other apps from the winget catalog" onchange={(v) => store.patchSettings({ sources: { ...s.sources, other: v } })} />{/snippet}
           </SRow>
+          {#if s.sources.other}
+            <div class="nest" in:rise>
+              <SRow label="Portable app folders" desc="Folders scanned for portable apps without shortcuts.">
+                {#snippet control()}
+                  <button class="add" onclick={addPortableDir}><Icon d={I.plus} size={14} width={2.5} />Add folder</button>
+                {/snippet}
+                {#snippet below()}
+                  {#each portableDirs as dir (dir)}
+                    <div class="exc" in:rise>
+                      <span class="en mono ellipsis" title={dir}>{dir}</span>
+                      <button class="x" aria-label="Remove {dir}" title="Remove" onclick={() => removePortableDir(dir)}><Icon d={I.close} size={14} width={2.5} /></button>
+                    </div>
+                  {/each}
+                {/snippet}
+              </SRow>
+            </div>
+          {/if}
           <SRow label="Drivers" desc="Graphics, network, audio and chipset drivers, your BIOS (never flashed here), and the updates Windows Update offers.">
             {#snippet control()}<Toggle checked={s.sources.drivers !== false} label="Drivers" onchange={(v) => store.patchSettings({ sources: { ...s.sources, drivers: v } })} />{/snippet}
           </SRow>
           <SRow label="Show installed apps in Get apps" desc="Also list apps you already have." id="show-installed">
             {#snippet control()}<Toggle checked={s.showInstalledInGetApps} labelledby="show-installed" onchange={(v) => store.patchSettings({ showInstalledInGetApps: v })} />{/snippet}
+          </SRow>
+          <SRow label="Setup backup" desc="Export installed apps and rules to JSON, or import on a new PC.">
+            {#snippet control()}
+              <Btn variant="raised" size="md" onclick={exportSetup}>Export</Btn>
+              <Btn variant="raised" size="md" onclick={importSetup}>Import</Btn>
+            {/snippet}
           </SRow>
         {:else if active === "general"}
           <h3 class="sub">Updates</h3>
@@ -316,6 +409,21 @@
               {/each}
             {/snippet}
           </SRow>
+          {#if pinnedEntries.length > 0}
+            <SRow label="Pinned versions" desc="Held at their pinned version or major release line.">
+              {#snippet below()}
+                {#each pinnedEntries as [id, pin] (id)}
+                  {@const a = store.app(id)}
+                  <div class="exc" in:rise>
+                    {#if a}<Mark app={a} size={24} fs={10} />{:else}<span class="ph-mark"></span>{/if}
+                    <span class="en ellipsis">{a?.name ?? id}</span>
+                    <span class="pin-badge mono">{pin}</span>
+                    <button class="x" aria-label="Unpin {a?.name ?? id}" title="Unpin" onclick={() => unpin(id)}><Icon d={I.close} size={14} width={2.5} /></button>
+                  </div>
+                {/each}
+              {/snippet}
+            </SRow>
+          {/if}
           <SRow label="Keep previous version" desc="Roll back without downloading again. Uses more disk space." id="keep-prev">
             {#snippet control()}<Toggle checked={s.keepPreviousVersions} labelledby="keep-prev" onchange={(v) => store.patchSettings({ keepPreviousVersions: v })} />{/snippet}
           </SRow>
@@ -352,6 +460,34 @@
           <SRow label="Open in the tray when Windows starts" desc={s.launchAtStartup ? "Starts hidden in the tray." : "Turn on background checking first."} dim={!s.launchAtStartup} id="tray">
             {#snippet control()}<Toggle checked={s.startMinimized && s.launchAtStartup} disabled={!s.launchAtStartup} labelledby="tray" onchange={(v) => store.patchSettings({ startMinimized: v })} />{/snippet}
           </SRow>
+          <div class="subrow">
+            <h3 class="sub">Windows startup programs</h3>
+            {#if (startupItems?.length ?? 0) > 8}
+              <input class="mini-search" bind:value={startupFilter} placeholder="Filter startup apps" aria-label="Filter startup apps" spellcheck="false" />
+            {/if}
+          </div>
+          {#if !startupItems}
+            <p class="note">Loading startup entries...</p>
+          {:else if filteredStartup.length === 0}
+            <p class="note">No matching startup programs.</p>
+          {:else}
+            <div class="slist">
+              {#each filteredStartup as it (it.id)}
+                <div class="sitem" class:off={!it.enabled}>
+                  <div class="sinfo">
+                    <span class="sname ellipsis">{it.name}</span>
+                    <span class="smeta ellipsis" title={it.command}>{it.publisher ? `${it.publisher}, ` : ""}{it.scope}</span>
+                  </div>
+                  <div class="sact">
+                    {#if it.exe}
+                      <button class="x" title="Show in folder" aria-label="Show {it.name} in folder" onclick={() => send("open_path_in_folder", { path: it.exe! })}><Icon d={I.folder} size={14} width={2.2} /></button>
+                    {/if}
+                    <Toggle checked={it.enabled} disabled={startupBusy === it.id || it.isSelf} label="Start {it.name} with Windows" onchange={(v) => toggleStartup(it, v)} />
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
         {:else if active === "downloads"}
           <SRow label="Download folder" desc={s.downloadDir ? `${s.downloadDir}\\The Updater 3D downloads${freeOf(s.downloadDir)}` : `In the app's own folder${freeOf("C:\\")}`}>
             {#snippet control()}
@@ -377,16 +513,58 @@
         {:else if active === "cleanup"}
           <SRow label="Download cache" desc="Used installers. Cleared after 14 days or above 5 GB.">
             {#snippet control()}
-              <span class="big">{bytes(st.cacheSize) || "0 B"}</span>
-              <Btn variant="raised" size="md" title="Clear download cache" disabled={st.cacheSize === 0} onclick={clearCache}>Clear cache</Btn>
+              <span class="big">{bytes(storage?.downloadCache ?? st.cacheSize) || "0 B"}</span>
+              <Btn variant="raised" size="md" title="Clear download cache" disabled={(storage?.downloadCache ?? st.cacheSize) === 0} onclick={clearCache}>Clear cache</Btn>
+            {/snippet}
+          </SRow>
+          <SRow label="Feed and icon cache" desc={storage ? `${bytes(storage.httpCache)} feeds, ${bytes(storage.iconCache)} icons.` : "Cached catalog data."}>
+            {#snippet control()}
+              <span class="big">{storage ? (bytes(storage.httpCache) || "0 B") : ""}</span>
+              <Btn variant="raised" size="md" disabled={!storage || storage.httpCache === 0} onclick={clearHttpCache}>Clear feeds</Btn>
+            {/snippet}
+          </SRow>
+          <SRow label="Saved settings snapshots" desc={storage ? `${storage.snapshotsCount} saved before updates or rollbacks.` : "Pre-update settings backups."}>
+            {#snippet control()}
+              <span class="big">{storage ? (bytes(storage.snapshotsBytes) || "0 B") : ""}</span>
+              <Btn variant="raised" size="md" disabled={!storage || storage.snapshotsBytes === 0} onclick={clearSnapshots}>Clear</Btn>
             {/snippet}
           </SRow>
           <SRow label="Dead shortcuts" desc="Shortcuts to programs that are gone.">
             {#snippet control()}<Btn variant="raised" size="md" onclick={() => ui.openDialog({ type: "leftovers", apps: [{ id: "system:dead-shortcuts", name: "Dead shortcuts", broken: true }] })}>Find</Btn>{/snippet}
           </SRow>
-          <SRow label="Logs" desc="Attach app.log to a bug report.">
+          <SRow label="Logs" desc={storage && storage.logsBytes > 0 ? `${bytes(storage.logsBytes)} in app logs.` : "Attach app.log to a bug report."}>
             {#snippet control()}<Btn variant="raised" size="md" onclick={() => send("open_logs_folder", {})}>Open log folder</Btn>{/snippet}
           </SRow>
+          {#if storage && storage.drives.length > 0}
+            <h3 class="sub">Drives</h3>
+            <div class="drives">
+              {#each storage.drives as d (d.path)}
+                {@const usedPct = d.total > 0 ? Math.min(100, Math.round(((d.total - d.free) / d.total) * 100)) : 0}
+                <div class="drow">
+                  <div class="dtop">
+                    <span class="dname">{d.path}</span>
+                    <span class="dmeta">{d.appCount ? `${d.appCount} ${d.appCount === 1 ? "app" : "apps"} (${bytes(d.appsBytes)}), ` : ""}{bytes(d.free)} free of {bytes(d.total)}</span>
+                  </div>
+                  <div class="dbar"><span style="width:{usedPct}%"></span></div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if storage && storage.largestApps.length > 0}
+            <h3 class="sub">Largest apps</h3>
+            <div class="slist">
+              {#each storage.largestApps as a (a.id)}
+                <a class="sitem link-row" href={appHref(a.id)} onclick={(e) => { e.preventDefault(); router.go(appHref(a.id)); }}>
+                  <Mark app={store.app(a.id) ?? a} size={24} fs={10} />
+                  <div class="sinfo">
+                    <span class="sname ellipsis">{a.name}</span>
+                    <span class="smeta ellipsis">{a.version}</span>
+                  </div>
+                  <span class="sbytes mono">{bytes(a.bytes)}</span>
+                </a>
+              {/each}
+            </div>
+          {/if}
         {:else if active === "adobe"}
           <SRow label="Creative Cloud" desc={st.ccInstalled ? "Installed on this PC." : "Not installed. Adobe apps need it."}>
             {#snippet control()}<span class="ccs" style:color={st.ccInstalled ? "var(--ok)" : "var(--err)"}><Dab color={st.ccInstalled ? "var(--ok)" : "var(--err)"} />{st.ccInstalled ? "Installed" : "Not installed"}</span>{/snippet}
@@ -620,6 +798,127 @@
     gap: 8px;
     font-size: 13px;
     font-weight: 500;
+  }
+  .pin-badge {
+    font-size: 12px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+  .subrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 28px;
+  }
+  .subrow .sub {
+    margin: 0;
+  }
+  .mini-search {
+    height: 28px;
+    width: 190px;
+    padding: 0 10px;
+    border: 1px solid var(--sep);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12px;
+    outline: none;
+  }
+  .mini-search:focus {
+    border-color: var(--text-3);
+  }
+  .slist {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+  }
+  .sitem {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 46px;
+    padding: 8px 0;
+    border-top: 1px solid var(--sep);
+  }
+  .sitem.off .sname {
+    color: var(--text-3);
+  }
+  .sitem.link-row {
+    padding: 8px 6px;
+    margin: 0 -6px;
+    border-radius: 6px;
+    transition: background-color var(--t-fast);
+  }
+  .sitem.link-row:hover {
+    background: var(--surface);
+  }
+  .sinfo {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sname {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .smeta {
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .sact {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+  .sbytes {
+    font-size: 13px;
+    color: var(--text-2);
+    flex: none;
+  }
+  .drives {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .drow {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .dtop {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13px;
+  }
+  .dname {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .dmeta {
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .dbar {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+  .dbar span {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+    background: var(--text-3);
   }
   @media (max-width: 999px) {
     .set {
