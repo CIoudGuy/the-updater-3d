@@ -22,7 +22,7 @@
   import { router } from "../lib/router.svelte";
   import { askUninstall, installVersion, modalOpen, openApp, openStorePage, repairApp, setIgnored, showInFolder, updateOne } from "../lib/actions";
   import { tryLoad } from "../lib/load";
-  import { aboutLine, isWindows, listedOnly } from "../lib/view";
+  import { aboutLine, isWindows, listedOnly, versionRowAction } from "../lib/view";
   import { bytes, cmpVersion, dateLong, dateShort, preParts, splitVersion } from "../lib/format";
   import { canCancel, canPause, cancelTip, jobStatus, pauseTip, pct } from "../lib/jobs";
   import { enter, reduced, rise } from "../lib/motion";
@@ -173,11 +173,8 @@
     import("@tauri-apps/plugin-opener").then((m) => m.openUrl(url)).catch(() => window.open(url, "_blank"));
   }
   function rowAction(v: VersionInfo): { label: string; title: string } | null {
-    if (!app || v.installed || app.readOnly || isDriver) return null;
-    if (sideBySide) return { label: `Install ${v.version}`, title: `Install ${v.version} next to ${app.version}` };
-    if (v.latest && cmpVersion(v.version, app.version) > 0) return null;
-    if (cmpVersion(v.version, app.version) < 0) return app.canRollback ? { label: `Roll back to ${v.version}`, title: `Roll back to ${v.version}` } : null;
-    return { label: `Install ${v.version}`, title: `Install ${v.version}` };
+    if (!app) return null;
+    return versionRowAction(app, v, sideBySide);
   }
 
   const verSplit = $derived(app ? splitVersion(app.version) : ["", ""]);

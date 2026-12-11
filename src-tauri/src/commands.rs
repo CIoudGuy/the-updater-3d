@@ -595,8 +595,9 @@ pub async fn get_storage_breakdown(core: C<'_>) -> Res<crate::setup::StorageBrea
 
 /// Clear cached HTTP responses and feeds (rebuilt automatically on next check).
 #[tauri::command]
-pub async fn clear_http_cache() -> Res<u64> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn clear_http_cache(core: C<'_>) -> Res<u64> {
+    let c = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
         let dir = paths::http_cache();
         let before = winutil::dir_size(&dir);
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -605,7 +606,9 @@ pub async fn clear_http_cache() -> Res<u64> {
                 let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
             }
         }
-        before.saturating_sub(winutil::dir_size(&dir))
+        let freed = before.saturating_sub(winutil::dir_size(&dir));
+        c.update_disk_status();
+        freed
     })
     .await
     .map_err(err)
@@ -613,8 +616,9 @@ pub async fn clear_http_cache() -> Res<u64> {
 
 /// Clear saved pre-update settings snapshots.
 #[tauri::command]
-pub async fn clear_settings_snapshots() -> Res<u64> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn clear_settings_snapshots(core: C<'_>) -> Res<u64> {
+    let c = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
         let dir = crate::snapshots::root();
         let before = winutil::dir_size(&dir);
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -623,7 +627,9 @@ pub async fn clear_settings_snapshots() -> Res<u64> {
                 let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
             }
         }
-        before.saturating_sub(winutil::dir_size(&dir))
+        let freed = before.saturating_sub(winutil::dir_size(&dir));
+        c.update_disk_status();
+        freed
     })
     .await
     .map_err(err)
@@ -642,8 +648,9 @@ pub async fn export_setup(app: AppHandle, core: C<'_>) -> Res<Option<String>> {
     let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
     let data = crate::setup::export(&apps, &settings);
     let json = serde_json::to_vec_pretty(&data).map_err(err)?;
-    std::fs::write(&path, json).map_err(err)?;
-    Ok(Some(path.display().to_string()))
+    let out = path.display().to_string();
+    tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, json)).await.map_err(err)?.map_err(err)?;
+    Ok(Some(out))
 }
 
 /// Pick an exported setup JSON file and preview what is missing on this PC.
@@ -655,7 +662,7 @@ pub async fn import_setup(app: AppHandle, core: C<'_>) -> Res<Option<crate::setu
         .await
         .map_err(err)?;
     let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
-    let raw = std::fs::read(&path).map_err(err)?;
+    let raw = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path)).await.map_err(err)?.map_err(err)?;
     let file: crate::setup::SetupFile = serde_json::from_slice(&raw).map_err(|e| format!("Could not read that setup file: {e}"))?;
     Ok(Some(crate::setup::preview_import(&file, &apps)))
 }
@@ -665,33 +672,8 @@ pub async fn import_setup(app: AppHandle, core: C<'_>) -> Res<Option<crate::setu
 pub async fn apply_setup_import(core: C<'_>, app_ids: Vec<String>, rules: Option<crate::setup::SetupRules>) -> Res<usize> {
     let c = core.inner().clone();
     if let Some(r) = rules {
-        let mut s = c.settings.read().clone();
-        for (k, v) in r.exceptions {
-            s.exceptions.entry(k).or_insert(v);
-        }
-        s.ignored.extend(r.ignored);
-        for (k, v) in r.pinned {
-            s.pinned.entry(k).or_insert(v);
-        }
-        for (k, v) in r.pre_releases {
-            s.pre_releases.entry(k).or_insert(v);
-        }
-        for (k, v) in r.driver_studio {
-            s.driver_studio.entry(k).or_insert(v);
-        }
-        for dir in r.portable_dirs {
-            if !s.portable_dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir)) {
-                s.portable_dirs.push(dir);
-            }
-        }
-        let patch = serde_json::json!({
-            "exceptions": s.exceptions,
-            "ignored": s.ignored,
-            "pinned": s.pinned,
-            "preReleases": s.pre_releases,
-            "driverStudio": s.driver_studio,
-            "portableDirs": s.portable_dirs,
-        });
+        let s = c.settings.read().clone();
+        let patch = crate::setup::merge_rules_patch(&s, &r);
         c.apply_settings(patch).await;
     }
     let mut queued = 0usize;

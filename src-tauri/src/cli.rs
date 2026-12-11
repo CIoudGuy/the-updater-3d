@@ -3,7 +3,7 @@
 //! invoked from PowerShell or Command Prompt so GUI launches never flash a console window.
 
 use crate::model::Source;
-use crate::sources::{self, adobe, blender, craft, other, tools, Installed};
+use crate::sources::{self, adobe, blender, craft, ghapps, other, tools, Installed};
 use crate::{store, winutil};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -63,7 +63,7 @@ struct CliApp {
     ignored: bool,
 }
 
-fn scan_local(s: &crate::model::Settings, cat: Option<&adobe::Catalog>, of: Option<&other::Feed>) -> Vec<Installed> {
+fn scan_local(s: &crate::model::Settings, cat: Option<&adobe::Catalog>, of: Option<&other::Feed>, include_programs: bool) -> Vec<Installed> {
     let un = winutil::uninstall_entries();
     let mut v = Vec::new();
     if s.sources.adobe {
@@ -81,6 +81,17 @@ fn scan_local(s: &crate::model::Settings, cat: Option<&adobe::Catalog>, of: Opti
     if s.sources.other {
         let extra: Vec<PathBuf> = s.portable_dirs.iter().map(PathBuf::from).collect();
         v.extend(other::scan_with_portable_dirs(&un, &v, of, &extra));
+    }
+    if include_programs && s.sources.other {
+        let me = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+        for p in crate::uninstall::programs::scan(&un, &v) {
+            if let (Some(a), Some(b)) = (p.install_dir.as_deref(), me.as_deref()) {
+                if winutil::same_path(a, b) {
+                    continue;
+                }
+            }
+            v.push(p);
+        }
     }
     v.retain(|i| !i.missing);
     v
@@ -114,7 +125,7 @@ pub fn run(cmd: CliCmd) -> i32 {
         }
         CliCmd::List { json } => {
             let s = store::load_settings();
-            let installed = scan_local(&s, None, None);
+            let installed = scan_local(&s, None, None, false);
             let rows: Vec<CliApp> = installed
                 .into_iter()
                 .map(|i| CliApp {
@@ -149,16 +160,18 @@ pub fn run(cmd: CliCmd) -> i32 {
             };
             rt.block_on(async move {
                 let s = store::load_settings();
-                let pre_installed = scan_local(&s, None, None);
+                let pre_installed = scan_local(&s, None, None, true);
+                let cat_apps: Vec<Installed> = pre_installed.iter().filter(|i| i.source != Source::Programs).cloned().collect();
                 let extra: Vec<std::path::PathBuf> = s.portable_dirs.iter().map(std::path::PathBuf::from).collect();
-                let (cat, cf, bf, tf, of) = tokio::join!(
+                let (cat, cf, bf, tf, of, gf) = tokio::join!(
                     async { if s.sources.adobe { adobe::fetch_catalog().await.ok() } else { None } },
                     async { if s.sources.craft { craft::fetch(s.craft_prereleases).await.ok() } else { None } },
-                    async { if s.sources.blender { blender::fetch(&pre_installed, s.blender_channel == "beta").await.ok() } else { None } },
-                    async { if s.sources.tools { tools::fetch(&pre_installed).await.ok() } else { None } },
-                    async { if s.sources.other { other::fetch_with_portable_dirs(&pre_installed, None, &extra).await.ok() } else { None } },
+                    async { if s.sources.blender { blender::fetch(&cat_apps, s.blender_channel == "beta").await.ok() } else { None } },
+                    async { if s.sources.tools { tools::fetch(&cat_apps).await.ok() } else { None } },
+                    async { if s.sources.other { other::fetch_with_portable_dirs(&cat_apps, None, &extra).await.ok() } else { None } },
+                    async { if s.sources.other { Some(ghapps::fetch(&pre_installed).await) } else { None } },
                 );
-                let installed = scan_local(&s, cat.as_ref(), of.as_ref());
+                let installed = scan_local(&s, cat.as_ref(), of.as_ref(), true);
                 let mut updates = Vec::new();
                 for i in &installed {
                     if i.read_only || s.ignored.contains(&i.id) {
@@ -170,6 +183,7 @@ pub fn run(cmd: CliCmd) -> i32 {
                         Source::Blender => bf.as_ref().and_then(|f| blender::latest_kept(i, &installed, f, s.blender_keep_patch_versions)),
                         Source::Tools => tf.as_ref().and_then(|f| tools::latest_with(i, &installed, f, s.pre_releases.get(&i.id).copied())),
                         Source::Other => of.as_ref().and_then(|f| other::latest(i, f)),
+                        Source::Programs => gf.as_ref().and_then(|f| ghapps::latest(i, f, s.pre_releases.get(&i.id).copied())),
                         _ => None,
                     };
                     let Some(l) = latest else { continue };

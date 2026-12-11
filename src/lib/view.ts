@@ -1,5 +1,5 @@
 // Small pure helpers for what the screens say and show, so they can be tested without the UI.
-import { countOf, nameList } from "./format.ts";
+import { cmpVersion, countOf, nameList } from "./format.ts";
 import type { Job, JobKind, Settings } from "./types";
 
 /** Apps whose files are gone: the ones a reinstall brings back, and removed programs that only left their entry in Windows' list (nothing to repair: they are removed from the list). */
@@ -27,12 +27,27 @@ export function aboutLine(app: { source: string; tagline: string | null; note: s
   return t && t !== app.note ? t : null;
 }
 
-/** The version in the Installed list's Latest column. An app whose updates are turned off shows the
- * version it has: its newer version shows only on its own page. */
-export function latestColumn(app: { source: string; status: string; latest: string | null; version: string; github?: string | null }, updatesOff: boolean): string {
+/** The version in the Installed list's Latest column. An app whose updates are turned off or pinned
+ * shows the version it has: its newer version shows only on its own page. */
+export function latestColumn(app: { source: string; status: string; latest: string | null; version: string; github?: string | null; pinned?: string | null }, updatesOff: boolean): string {
   if (listedOnly(app) || app.status === "missing") return "";
   if (app.status === "update") return app.latest ?? "";
-  return updatesOff ? app.version : (app.latest ?? app.version);
+  return updatesOff || !!app.pinned ? app.version : (app.latest ?? app.version);
+}
+
+/** Row action button in AppDetail's Version history list. Keeps Install available on the latest row
+ * when the header Update button is hidden (pinned or updates turned off). */
+export function versionRowAction(
+  app: { status: string; version: string; readOnly?: boolean; canRollback?: boolean; manualUrl?: string | null; source: string },
+  v: { version: string; installed: boolean; latest: boolean },
+  sideBySide: boolean,
+): { label: string; title: string } | null {
+  if (v.installed || app.readOnly || app.source === "drivers") return null;
+  if (sideBySide) return { label: `Install ${v.version}`, title: `Install ${v.version} next to ${app.version}` };
+  const cmp = cmpVersion(v.version, app.version);
+  if (v.latest && app.status === "update" && !app.manualUrl && cmp > 0) return null;
+  if (cmp < 0) return app.canRollback ? { label: `Roll back to ${v.version}`, title: `Roll back to ${v.version}` } : null;
+  return { label: `Install ${v.version}`, title: `Install ${v.version}` };
 }
 
 /** A source filter that points at a source with no apps left falls back to "all". */

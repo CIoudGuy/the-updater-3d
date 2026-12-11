@@ -58,13 +58,17 @@ pub struct SetupImportPreview {
 
 /// Convert an installed app id to its Get apps catalog id when installable on a new PC.
 pub fn catalog_id_of(a: &AppEntry) -> Option<String> {
-    if a.is_self || a.read_only || a.source == Source::Drivers || a.source == Source::Programs {
+    if a.is_self || a.read_only || a.manual_url.is_some() || a.store_url.is_some() || a.source == Source::Drivers || a.source == Source::Programs {
         return None;
     }
     match a.source {
         Source::Craft | Source::Blender => Some(a.id.clone()),
         Source::Adobe => {
-            // "adobe:SBSTP" -> keep id; catalog install matches prefix or exact id.
+            // Internal Creative Cloud components (ACR, CCXP, COSY, LIBS, etc.) are not installable catalog apps.
+            let sap = a.id.split(':').nth(1).unwrap_or("");
+            if crate::sources::adobe::is_component(sap) {
+                return None;
+            }
             Some(a.id.clone())
         }
         Source::Tools => {
@@ -153,6 +157,7 @@ pub fn preview_import(file: &SetupFile, current: &[AppEntry]) -> SetupImportPrev
         + file.rules.ignored.len()
         + file.rules.pinned.len()
         + file.rules.pre_releases.len()
+        + file.rules.driver_studio.len()
         + file.rules.portable_dirs.len();
     SetupImportPreview {
         exported_at: file.exported_at.clone(),
@@ -162,6 +167,49 @@ pub fn preview_import(file: &SetupFile, current: &[AppEntry]) -> SetupImportPrev
         rule_count,
         rules: file.rules.clone(),
     }
+}
+
+/// Merge imported setup rules into existing settings without overwriting entries already configured on this PC.
+pub fn merge_rules_patch(current: &Settings, r: &SetupRules) -> serde_json::Value {
+    let mut s = current.clone();
+    for (k, v) in &r.exceptions {
+        s.exceptions.entry(k.clone()).or_insert(*v);
+    }
+    s.ignored.extend(r.ignored.iter().cloned());
+    for (k, v) in &r.pinned {
+        s.pinned.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for (k, v) in &r.pre_releases {
+        s.pre_releases.entry(k.clone()).or_insert(*v);
+    }
+    for (k, v) in &r.driver_studio {
+        s.driver_studio.entry(k.clone()).or_insert(*v);
+    }
+    for dir in &r.portable_dirs {
+        if !s.portable_dirs.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
+            s.portable_dirs.push(dir.clone());
+        }
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("exceptions".into(), serde_json::json!(s.exceptions));
+    map.insert("ignored".into(), serde_json::json!(s.ignored));
+    map.insert("pinned".into(), serde_json::json!(s.pinned));
+    map.insert("preReleases".into(), serde_json::json!(s.pre_releases));
+    map.insert("driverStudio".into(), serde_json::json!(s.driver_studio));
+    map.insert("portableDirs".into(), serde_json::json!(s.portable_dirs));
+    if let Some(ref sources) = r.sources {
+        map.insert("sources".into(), serde_json::json!(sources));
+    }
+    if let Some(v) = r.craft_prereleases {
+        map.insert("craftPrereleases".into(), serde_json::json!(v));
+    }
+    if let Some(ref ch) = r.blender_channel {
+        map.insert("blenderChannel".into(), serde_json::json!(ch));
+    }
+    if let Some(v) = r.blender_keep_patch_versions {
+        map.insert("blenderKeepPatchVersions".into(), serde_json::json!(v));
+    }
+    serde_json::Value::Object(map)
 }
 
 // ---------------------------------------------------------------- storage breakdown
@@ -349,5 +397,56 @@ mod tests {
         assert_eq!(prev.missing_manual.len(), 1);
         assert_eq!(prev.missing_manual[0].name, "Custom Tool");
         assert_eq!(prev.rule_count, 2);
+    }
+
+    #[test]
+    fn adobe_components_and_manual_or_store_apps_are_not_marked_installable() {
+        let mut settings = Settings::default();
+        settings.driver_studio.insert("driver:nvidia:0".into(), true);
+        let mut store_app = sample("other:Canva.Affinity", Source::Other, "Affinity", None, None);
+        store_app.store_url = Some("ms-windows-store://pdp/?productid=123".into());
+        let mut manual_app = sample("other:Vendor.Tool", Source::Other, "Manual Tool", None, None);
+        manual_app.manual_url = Some("https://example.com/releases".into());
+        let apps = vec![
+            sample("adobe:PHSP:27", Source::Adobe, "Photoshop", None, None),
+            sample("adobe:CCXP:7", Source::Adobe, "CCX Process", None, None),
+            sample("adobe:ACR:18", Source::Adobe, "Camera Raw", None, None),
+            store_app,
+            manual_app,
+        ];
+        let exported = export(&apps, &settings);
+        let by_id = |id: &str| exported.apps.iter().find(|a| a.id == id).unwrap();
+        assert!(by_id("adobe:PHSP:27").installable);
+        assert!(!by_id("adobe:CCXP:7").installable, "Adobe internal component must not be queued for install");
+        assert!(!by_id("adobe:ACR:18").installable, "Adobe internal component must not be queued for install");
+        assert!(!by_id("other:Canva.Affinity").installable, "Store app must not be marked installable");
+        assert!(!by_id("other:Vendor.Tool").installable, "Manual-only app must not be marked installable");
+        let prev = preview_import(&exported, &[]);
+        assert_eq!(prev.rule_count, 1, "driver_studio rule must be counted");
+    }
+
+    #[test]
+    fn merge_rules_patch_preserves_existing_and_imports_all_fields() {
+        let mut cur = Settings::default();
+        cur.pinned.insert("blender:4.5".into(), "4.5.1".into());
+        cur.portable_dirs.push(r"D:\Tools".into());
+        let rules = SetupRules {
+            sources: Some(Sources { adobe: false, ..cur.sources.clone() }),
+            pinned: BTreeMap::from([("blender:4.5".into(), "4.*".into()), ("other:Git.Git".into(), "2.*".into())]),
+            portable_dirs: vec![r"d:\tools".into(), r"E:\Portable".into()],
+            craft_prereleases: Some(true),
+            blender_channel: Some("beta".into()),
+            blender_keep_patch_versions: Some(true),
+            ..Default::default()
+        };
+        let patch = merge_rules_patch(&cur, &rules);
+        let merged = crate::store::merge(&cur, patch);
+        assert_eq!(merged.pinned.get("blender:4.5").map(String::as_str), Some("4.5.1"), "existing pin preserved");
+        assert_eq!(merged.pinned.get("other:Git.Git").map(String::as_str), Some("2.*"), "new pin imported");
+        assert_eq!(merged.portable_dirs, vec![r"D:\Tools".to_string(), r"E:\Portable".to_string()]);
+        assert!(!merged.sources.adobe);
+        assert!(merged.craft_prereleases);
+        assert_eq!(merged.blender_channel, "beta");
+        assert!(merged.blender_keep_patch_versions);
     }
 }

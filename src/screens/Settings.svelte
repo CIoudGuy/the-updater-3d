@@ -177,7 +177,12 @@
   let startupBusy = $state<string | null>(null);
   let startupFilter = $state("");
   async function loadStartup() {
-    startupItems = await call("get_startup_items", {});
+    try {
+      startupItems = await call("get_startup_items", {});
+    } catch (e) {
+      startupItems = [];
+      store.toast("err", String(e));
+    }
   }
   async function toggleStartup(it: StartupItem, enabled: boolean) {
     startupBusy = it.id;
@@ -185,7 +190,7 @@
       await call("set_startup_enabled", { id: it.id, enabled });
       if (startupItems) startupItems = startupItems.map((x) => (x.id === it.id ? { ...x, enabled } : x));
     } catch (e) {
-      store.toast("err", String(e));
+      if (!String(e).toLowerCase().includes("declined")) store.toast("err", String(e));
     } finally {
       startupBusy = null;
     }
@@ -200,7 +205,11 @@
   // ----- storage breakdown -----
   let storage = $state<StorageBreakdown | null>(null);
   async function loadStorage() {
-    storage = await call("get_storage_breakdown", {});
+    try {
+      storage = await call("get_storage_breakdown", {});
+    } catch (e) {
+      store.toast("err", String(e));
+    }
   }
   async function clearHttpCache() {
     const n = await call("clear_http_cache", {});

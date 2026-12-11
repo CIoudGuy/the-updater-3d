@@ -1,7 +1,7 @@
 // node --test src/lib/view.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { allSourcesOff, failedCount, failedSentence, groupOrAll, installedNone, aboutLine, isEmptyLibrary, isWindows, latestColumn, listedOnly, lowDiskWords, splitMissing, timeLeft } from "./view.ts";
+import { allSourcesOff, failedCount, failedSentence, groupOrAll, installedNone, aboutLine, isEmptyLibrary, isWindows, latestColumn, listedOnly, lowDiskWords, splitMissing, timeLeft, versionRowAction } from "./view.ts";
 
 test("Windows' own updates are told apart from the drivers they are listed with", () => {
   assert.equal(isWindows({ source: "drivers", id: "driver:win:status" }), true);
@@ -34,13 +34,30 @@ test("an app's page shows its short description, not a publisher or a driver kin
   assert.equal(aboutLine({ source: "other", tagline: "  ", note: null }), null);
 });
 
-test("an app whose updates are off shows the version it has, not the newer one", () => {
+test("an app whose updates are off or pinned shows the version it has, not the newer one", () => {
   const app = { source: "other", status: "current", latest: "2.0", version: "1.0" };
   assert.equal(latestColumn(app, true), "1.0");
+  assert.equal(latestColumn({ ...app, pinned: "1.*" }, false), "1.0");
   assert.equal(latestColumn(app, false), "2.0");
   assert.equal(latestColumn({ ...app, status: "update" }, false), "2.0");
   assert.equal(latestColumn({ ...app, source: "programs", github: null }, false), "");
   assert.equal(latestColumn({ ...app, source: "programs", github: "o/r", status: "update" }, false), "2.0");
+});
+
+test("pinned or ignored apps still offer Install on the latest row in version history", () => {
+  const latest = { version: "5.0.0", installed: false, latest: true };
+  // Normal update: header already shows Update to 5.0.0, so the latest row omits a duplicate button.
+  assert.equal(versionRowAction({ source: "other", status: "update", version: "4.5.0", canRollback: true }, latest, false), null);
+  // Pinned or ignored (status is current): header has no Update button, so the row offers Install 5.0.0.
+  assert.deepEqual(versionRowAction({ source: "other", status: "current", version: "4.5.0", canRollback: true }, latest, false), {
+    label: "Install 5.0.0",
+    title: "Install 5.0.0",
+  });
+  // Older version offers Roll back when allowed.
+  assert.deepEqual(versionRowAction({ source: "other", status: "current", version: "4.5.0", canRollback: true }, { version: "4.0.0", installed: false, latest: false }, false), {
+    label: "Roll back to 4.0.0",
+    title: "Roll back to 4.0.0",
+  });
 });
 
 test("a search that only the Updates filter hides says so and offers to show all", () => {

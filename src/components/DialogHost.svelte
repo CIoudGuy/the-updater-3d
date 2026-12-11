@@ -100,6 +100,11 @@
   function toggleImportId(id: string) {
     importPicked = importPicked.includes(id) ? importPicked.filter((x) => x !== id) : [...importPicked, id];
   }
+  const allImportPicked = $derived(d?.type === "import-setup" && d.preview.missingInstallable.length > 0 && importPicked.length === d.preview.missingInstallable.length);
+  function toggleAllImport() {
+    if (d?.type !== "import-setup") return;
+    importPicked = allImportPicked ? [] : d.preview.missingInstallable.map((a) => a.id);
+  }
   async function runImportSetup() {
     if (d?.type !== "import-setup" || importing) return;
     importing = true;
@@ -253,6 +258,11 @@
       {d.preview.alreadyInstalled} already installed, {d.preview.missingInstallable.length} ready to install{d.preview.missingManual.length ? `, ${d.preview.missingManual.length} non-catalog` : ""}.
     </p>
     {#if d.preview.missingInstallable.length > 0}
+      {#if d.preview.missingInstallable.length > 1}
+        <div class="imp-bar">
+          <button class="imp-all" onclick={toggleAllImport}>{allImportPicked ? "Select none" : "Select all"}</button>
+        </div>
+      {/if}
       <ul class="plist many">
         {#each d.preview.missingInstallable as a (a.id)}
           <li>
@@ -268,10 +278,14 @@
       </div>
     {/if}
     <div class="actions first">
-      <Btn variant="raised" onclick={() => ui.closeDialog()} hint="Esc">Cancel</Btn>
-      <Btn variant="primary" disabled={importing || (!importPicked.length && !importRules)} onclick={runImportSetup}>
-        {importPicked.length ? `Install ${importPicked.length}` : "Import rules"}
-      </Btn>
+      {#if d.preview.missingInstallable.length === 0 && d.preview.ruleCount === 0}
+        <Btn variant="primary" onclick={() => ui.closeDialog()} hint="Esc">Close</Btn>
+      {:else}
+        <Btn variant="raised" onclick={() => ui.closeDialog()} hint="Esc">Cancel</Btn>
+        <Btn variant="primary" disabled={importing || (!importPicked.length && !importRules)} onclick={runImportSetup}>
+          {importPicked.length ? `Install ${importPicked.length}` : "Import rules"}
+        </Btn>
+      {/if}
     </div>
   </Dialog>
 {/if}
@@ -316,6 +330,20 @@
   .plist.many {
     margin-top: 16px;
     max-height: 220px;
+  }
+  .imp-bar {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 12px;
+    margin-bottom: -10px;
+  }
+  .imp-all {
+    font-size: 12px;
+    color: var(--text-3);
+    transition: color var(--t-fast);
+  }
+  .imp-all:hover {
+    color: var(--text);
   }
   .pnote {
     font-size: 12px;
